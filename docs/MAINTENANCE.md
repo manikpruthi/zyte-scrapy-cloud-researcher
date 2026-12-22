@@ -26,7 +26,7 @@ Self-contained guide for maintaining, updating, and deploying this Scrapy Cloud 
 
 ### 2. Update Scrapy Cloud Models (`.github/workflows/update-models.yml`)
 
-- Manual only (`workflow_dispatch`). Updates only `CMD_MODELS` via `GET` + `PATCH https://app.zyte.com/api/v2/projects/890284`, preserving all other settings (`COMMAND_CODE_API_KEY`, `GITHUB_TOKEN`, `MAUSBOT_MCP_URL`, `MAUSBOT_MCP_TOKEN`).
+- Manual only (`workflow_dispatch`). Updates `CMD_MODELS` or `CMD_SYNTH_MODELS` (via `target` input) using `GET` + `PATCH https://app.zyte.com/api/v2/projects/890284`, preserving all other settings (`COMMAND_CODE_API_KEY`, `GITHUB_TOKEN`, `MAUSBOT_MCP_URL`, `MAUSBOT_MCP_TOKEN`).
 - Presets: `default-deepseek-ember` (`deepseek/deepseek-v4.1-flash,meta/muse-ember-1.1`), `free-models` (`reflection/beam-contributor:free,stealth/glyph-cluster:free,recursive/flint-v1.1:free`), or `custom` (comma-separated IDs, never paste keys).
 - CLI equivalent:
 
@@ -100,7 +100,10 @@ For `GITHUB_TOKEN`, avoid using your primary personal account token for aggressi
 
 ## Known Platform Quirks
 
-- **Session isolation:** every round and synthesis call uses `cmd --no-session` with a fresh `HOME=/tmp/cmd-home-<phase>` deleted right after exit, so runs never leak history or RAM across jobs or rounds.
+- **Session isolation:** every round and synthesis/polish call uses `cmd --no-session` with a fresh `HOME=/tmp/cmd-home-<phase>` deleted right after exit, so runs never leak history or RAM across jobs or rounds.
+- **GitHub API pacing & rate-limit waits:** `research_fetch.py` paces `api.github.com/search/*` ≥ 7 s apart and core calls ≥ 2 s apart, sleeps with 30 s heartbeat logs until `X-RateLimit-Reset` when within `RESEARCH_MAX_RATE_WAIT` (`60` s `quick`, `120` s `standard`, `1800` s `deep`, `3700` s `exhaustive`), and falls back to zero-quota GitHub HTML metadata + `raw.githubusercontent.com` READMEs when rate-limited.
+- **Stage B1/B2/B3 report pipeline:** dynamic `pages_digest.md` (complete source index + scaled excerpts), curated synthesis (B1), editorial polish with rollback safety (B2), and deterministic Python citation normalization (B3).
+- **Status semantics:** `status: "success"` whenever all planned rounds complete (or `DONE` is written) and synthesis succeeds — even if an earlier extraction round hit its per-round turn cap before advancing.
 - **MausBot Cloudflare rule:** `https://mcp.mausbot.com` blocks Python's default `urllib` User-Agent with Cloudflare Error `1010`; `research_worker.py` always sends `User-Agent: ZyteResearchWorker/1.0`.
 - **MCP handoff ownership:** `research_worker.py` strips `MAUSBOT_MCP_URL` / `MAUSBOT_MCP_TOKEN` from `cmd`'s env, persists the Collection record first, and calls `hand_off_task` directly from Python on all terminal states (`success`, `partial`, `timeout`, `max_turns`, `cancelled`, `failed`, `error`).
 - **Scrapy 2.20:** uses `async def start()` instead of `start_requests()`.

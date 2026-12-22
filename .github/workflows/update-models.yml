@@ -3,8 +3,16 @@ name: Update Scrapy Cloud Models
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: "Which Project Setting to update"
+        required: true
+        type: choice
+        default: CMD_MODELS
+        options:
+          - CMD_MODELS
+          - CMD_SYNTH_MODELS
       preset:
-        description: "Model fallback chain preset for CMD_MODELS"
+        description: "Model fallback chain preset"
         required: true
         type: choice
         default: default-deepseek-ember
@@ -27,9 +35,10 @@ jobs:
     env:
       PROJECT_ID: "890284"
     steps:
-      - name: Update CMD_MODELS via Zyte v2 API
+      - name: Update model setting via Zyte v2 API
         env:
           SHUB_APIKEY: ${{ secrets.SHUB_APIKEY }}
+          INPUT_TARGET: ${{ inputs.target }}
           INPUT_PRESET: ${{ inputs.preset }}
           INPUT_CUSTOM_MODELS: ${{ inputs.custom_models }}
         run: |
@@ -64,8 +73,11 @@ jobs:
           with urllib.request.urlopen(get_req, timeout=30) as resp:
               data = json.loads(resp.read().decode())
 
+          target_key = os.environ.get("INPUT_TARGET", "CMD_MODELS").strip()
+          if target_key not in ("CMD_MODELS", "CMD_SYNTH_MODELS"):
+              raise SystemExit(f"Unsupported target key: {target_key!r}")
           settings = dict(data.get("settings") or {})
-          settings["CMD_MODELS"] = new_models
+          settings[target_key] = new_models
 
           payload = json.dumps({"settings": settings}).encode()
           patch_req = urllib.request.Request(
@@ -83,5 +95,5 @@ jobs:
 
           print(f"HTTP {status}")
           print(f"settings keys: {sorted((updated.get('settings') or {}).keys())}")
-          print(f"CMD_MODELS={new_models}")
+          print(f"{target_key}={new_models}")
           PY

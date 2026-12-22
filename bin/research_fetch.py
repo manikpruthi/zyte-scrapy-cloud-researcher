@@ -168,12 +168,44 @@ class _HTMLTextExtractor(html.parser.HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", compact).strip()
 
 
-def _http_get(url: str, headers: dict, timeout: int):
+_GH_PACE_LOCK = threading.Lock()
+_GH_LAST_TS = {"search": 0.0, "core": 0.0}
+_GH_MIN_GAP = {"search": 7.0, "core": 2.0}
+
+
+def _pace_github_api(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.netloc != "api.github.com":
+        return
+    bucket = "search" if parsed.path.startswith("/search/") else "core"
+    min_gap = _GH_MIN_GAP[bucket]
+    with _GH_PACE_LOCK:
+        now = time.monotonic()
+        wait = min_gap - (now - _GH_LAST_TS[bucket])
+        if wait > 0:
+            time.sleep(wait)
+        _GH_LAST_TS[bucket] = time.monotonic()
+
+
+def _sleep_with_heartbeat(wait_s: int, url: str) -> None:
+    print(f"[RATE_LIMIT] waiting {wait_s}s until reset for {url}", flush=True)
+    remaining = int(wait_s)
+    while remaining > 0:
+        step = min(30, remaining)
+        time.sleep(step)
+        remaining -= step
+        if remaining > 0:
+            print(f"[RATE_LIMIT] sleeping... remaining={remaining}s for {url}", flush=True)
+
+
+def _http_get(url: str, headers: dict, timeout: int, max_rate_wait: int = 90):
     """Return (http_code, body_bytes, resp_headers, error_str)."""
     req_headers = {"User-Agent": USER_AGENT}
     req_headers.update(headers or {})
     last_err = None
-    for attempt in range(2):
+    waited_rate_limit = False
+    for attempt in range(3):
+        _pace_github_api(url)
         req = urllib.request.Request(url, headers=req_headers, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -189,17 +221,31 @@ def _http_get(url: str, headers: dict, timeout: int):
             if exc.code in (403, 429):
                 rem = hdrs.get("X-RateLimit-Remaining") or hdrs.get("x-ratelimit-remaining")
                 rst = hdrs.get("X-RateLimit-Reset") or hdrs.get("x-ratelimit-reset")
+                retry_after = hdrs.get("Retry-After") or hdrs.get("retry-after")
                 if rem is not None or rst is not None:
                     err_msg += f" (ratelimit remaining={rem}, reset={rst})"
+                wait_s = None
+                if not waited_rate_limit and max_rate_wait > 0:
+                    if retry_after and retry_after.isdigit():
+                        wait_s = max(5, int(retry_after) + 2)
+                    elif str(rem) == "0" and rst and str(rst).isdigit():
+                        wait_s = max(5, int(int(rst) - time.time()) + 3)
+                    elif exc.code == 429:
+                        wait_s = 15
+                if wait_s is not None and wait_s <= max_rate_wait:
+                    waited_rate_limit = True
+                    _sleep_with_heartbeat(wait_s, url)
+                    continue
+                return exc.code, b"", hdrs, err_msg
             elif body:
                 snippet = re.sub(r"\s+", " ", body)[:160]
                 err_msg += f" ({snippet})"
-            if exc.code in NO_RETRY_CODES or exc.code < 500 or attempt == 1:
+            if exc.code in NO_RETRY_CODES or exc.code < 500 or attempt >= 1:
                 return exc.code, b"", hdrs, err_msg
             last_err = err_msg
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
-            if attempt == 1:
+            if attempt >= 1:
                 return 0, b"", {}, last_err
         time.sleep(2)
     return 0, b"", {}, last_err or "unknown error"
@@ -279,14 +325,39 @@ def _extract_jina_title(md: str) -> str:
     return m.group(1).strip()[:160] if m else ""
 
 
-def _fetch_content(canon_url: str, timeout: int):
+def _scrape_github_repo_html_meta(canon_url: str, owner: str, repo: str, timeout: int):
+    """Best-effort HTML metadata fallback (stars, description) using zero GitHub API quota."""
+    code, data, _, _ = _http_get(canon_url, {"Accept": "text/html"}, timeout, max_rate_wait=0)
+    if code != 200 or not data:
+        return "", ""
+    text = data.decode("utf-8", errors="replace")
+    desc = ""
+    m_desc = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', text, re.IGNORECASE)
+    if m_desc:
+        desc = re.sub(r"\s+", " ", m_desc.group(1)).strip()[:240]
+    stars = ""
+    m_star = re.search(r'id=["\']repo-stars-counter-star["\'][^>]*title=["\']([^"\']+)["\']', text, re.IGNORECASE)
+    if not m_star:
+        m_star = re.search(r'id=["\']repo-stars-counter-star["\'][^>]*>([^<]+)<', text, re.IGNORECASE)
+    if m_star:
+        stars = m_star.group(1).strip()
+    meta_lines = [f"# {owner}/{repo}", "", f"- Repo: {canon_url}"]
+    if stars:
+        meta_lines.append(f"- Stars: {stars}")
+    if desc:
+        meta_lines.append(f"- Description: {desc}")
+    meta_lines.extend(["", "## README", ""])
+    return desc, "\n".join(meta_lines)
+
+
+def _fetch_content(canon_url: str, timeout: int, max_rate_wait: int = 90):
     """Return (status_str, http_code, title, markdown_body, error_str)."""
     # 1. GitHub repository root
     gh_repo = _parse_github_repo(canon_url)
     if gh_repo:
         owner, repo = gh_repo
         api_url = f"https://api.github.com/repos/{owner}/{repo}"
-        code, meta_bytes, _, meta_err = _http_get(api_url, _github_headers(), timeout)
+        code, meta_bytes, _, meta_err = _http_get(api_url, _github_headers(), timeout, max_rate_wait=max_rate_wait)
         meta_md = ""
         branch = "HEAD"
         title = f"{owner}/{repo}"
@@ -315,6 +386,13 @@ def _fetch_content(canon_url: str, timeout: int):
                 )
             except Exception:
                 meta_md = ""
+        elif code in (403, 429):
+            # Zero-quota HTML metadata fallback when GitHub REST API is rate-limited
+            h_desc, h_md = _scrape_github_repo_html_meta(canon_url, owner, repo, timeout)
+            if h_md:
+                meta_md = h_md
+                if h_desc:
+                    title = f"{owner}/{repo} - {h_desc[:100]}"
         readme_text = ""
         readme_code = 0
         for candidate in (
@@ -322,13 +400,13 @@ def _fetch_content(canon_url: str, timeout: int):
             f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/readme.md",
             f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD/README.rst",
         ):
-            rc, rb, _, _ = _http_get(candidate, {}, timeout)
+            rc, rb, _, _ = _http_get(candidate, {}, timeout, max_rate_wait=0)
             readme_code = rc
             if rc == 200 and rb.strip():
                 readme_text = rb.decode("utf-8", errors="replace")
                 break
         if not readme_text:
-            jc, jb, _, jerr = _http_get(f"https://r.jina.ai/{canon_url}", {"X-Return-Format": "markdown"}, timeout)
+            jc, jb, _, jerr = _http_get(f"https://r.jina.ai/{canon_url}", {"X-Return-Format": "markdown"}, timeout, max_rate_wait=0)
             if jc == 200 and jb.strip():
                 readme_text = jb.decode("utf-8", errors="replace")
                 readme_code = jc
@@ -339,15 +417,13 @@ def _fetch_content(canon_url: str, timeout: int):
         body = (meta_md + readme_text).strip()
         if not body:
             return "error", readme_code or code, f"{owner}/{repo}", "", meta_err or "empty repo content"
-        if meta_err and not meta_md:
-            body = f"> Note: GitHub API metadata unavailable ({meta_err}).\n\n" + body
         return "ok", 200, title, body, ""
 
     parsed = urllib.parse.urlsplit(canon_url)
 
     # 2. GitHub REST API
     if parsed.netloc == "api.github.com":
-        code, data, _, err = _http_get(canon_url, _github_headers(), timeout)
+        code, data, _, err = _http_get(canon_url, _github_headers(), timeout, max_rate_wait=max_rate_wait)
         if code == 200 and data:
             title, body = _format_github_api_json(canon_url, data)
             return "ok", code, title, body, ""
@@ -355,7 +431,7 @@ def _fetch_content(canon_url: str, timeout: int):
 
     # 3. Raw text / markdown / JSON / YAML
     if parsed.netloc == "raw.githubusercontent.com" or parsed.path.lower().endswith(RAW_TEXT_EXTS):
-        code, data, _, err = _http_get(canon_url, {}, timeout)
+        code, data, _, err = _http_get(canon_url, {}, timeout, max_rate_wait=min(90, max_rate_wait))
         if code == 200 and data:
             body = data.decode("utf-8", errors="replace")
             title = parsed.path.rsplit("/", 1)[-1] or parsed.netloc
@@ -367,6 +443,7 @@ def _fetch_content(canon_url: str, timeout: int):
         f"https://r.jina.ai/{canon_url}",
         {"X-Return-Format": "markdown"},
         timeout,
+        max_rate_wait=min(90, max_rate_wait),
     )
     if j_code == 200 and j_data.strip():
         body = j_data.decode("utf-8", errors="replace")
@@ -434,6 +511,12 @@ def main(argv=None):
     parser.add_argument("--round", type=int, default=1, help="Current research round number")
     parser.add_argument("--max-workers", type=int, default=4, help="Parallel fetch threads (1..6)")
     parser.add_argument("--timeout", type=int, default=35, help="Per-request timeout in seconds")
+    parser.add_argument(
+        "--max-rate-wait",
+        type=int,
+        default=int(os.environ.get("RESEARCH_MAX_RATE_WAIT", "90") or "90"),
+        help="Max seconds to wait on HTTP 403/429 rate-limit reset before failing (env: RESEARCH_MAX_RATE_WAIT)",
+    )
     parser.add_argument("--refetch", action="store_true", help="Re-fetch URLs even if cached in url_index.json")
     args = parser.parse_args(argv)
 
@@ -518,7 +601,7 @@ def main(argv=None):
             if shutil.disk_usage(workspace).free < MIN_FREE_DISK_BYTES:
                 status, code, title, body, err = "disk_low", 0, "", "", "free disk under 300 MB"
             else:
-                status, code, title, body, err = _fetch_content(canon, args.timeout)
+                status, code, title, body, err = _fetch_content(canon, args.timeout, max_rate_wait=args.max_rate_wait)
 
         truncated = False
         file_rel = ""

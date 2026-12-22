@@ -10,9 +10,14 @@ Autonomous multi-round, disk-backed deep research worker running Command Code CL
 
 - **Multi-round deep research (`--depth`):** runs fresh `--no-session` `cmd` processes per round so RAM stays flat (~160–250 MB out of 1 GB) even across multi-hour runs, saving extracted evidence to `/tmp/research` (2.5 GB container disk).
 - **Depth presets:** `quick` (1×25 + 16 synth, 30m), `standard` (2×30 + 20 synth, 60m), `deep` (4×35 + 24 synth, 3h), and `exhaustive` (6×40 + 28 synth, 6h), with early exit when `/tmp/research/DONE` is written.
-- **Canonical URL deduplication (`research_fetch.py`):** stdlib-only batch fetcher with canonical URL normalization (`url_index.json` + `sources.jsonl`), skipping already-fetched URLs (`[CACHED]`) and prior failures (`[SKIP_PREV_ERR]`), per-domain throttling, 300 MB free-disk guard, GitHub repo metadata + README bundling, compact GitHub API search formatting, and Jina Reader + HTML fallback.
+- **Canonical URL deduplication & rate-limit resilience (`research_fetch.py`):** stdlib-only batch fetcher with canonical URL normalization (`url_index.json` + `sources.jsonl`), skipping cached URLs (`[CACHED]`) and prior non-rate-limit errors (`[SKIP_PREV_ERR]`), per-domain throttling, **GitHub API pacing** (`search/*` ≥ 7 s apart, core ≥ 2 s apart), **wait-for-reset retry** on HTTP 403/429 (up to 60 s on `quick`, 120 s on `standard`, 30 m on `deep`, ~61 m on `exhaustive`), zero-quota HTML metadata fallback for GitHub repos when API-limited, 300 MB disk guard, and Jina Reader + HTML fallback.
+- **Publication-ready synthesis entirely inside Scrapy Cloud:**
+  - **Dynamic `pages_digest.md`:** lists ALL `ok` sources in a complete index and dynamically scales excerpt length so 100+ sources fit inside one synthesis read.
+  - **Stage B1 (Curated synthesis):** enforces readable prose + Top Standout Findings + scannable tables, filtering out 0-star homework/tutorials, dead 404s, and self-references to `zyte-scrapy-cloud-researcher`.
+  - **Stage B2 (Editorial polish):** fresh offline pass that smooths prose, tables, spacing, and strips remaining fluff/internal notes (restoring the B1 draft automatically if shortened/corrupted).
+  - **Stage B3 (Deterministic Python citation normalizer):** renumbers inline `[n]` sequentially `[1]..[K]`, removes 404s, deduplicates `.html`/`.md` doc pairs, and rewrites a clean numbered `## Sources` list.
+- **Optional `CMD_SYNTH_MODELS`:** lets synthesis/polish use a stronger writer model independently of extraction (`CMD_MODELS`).
 - **Cross-job continuation (`--seed-job`):** loads a prior job's report into `prior_context.md` and seeds `url_index.json` so follow-up runs don't re-scrape URLs already gathered (override with `--refetch-seed`).
-- **Dedicated offline synthesis & fallback:** pre-builds a compact `/tmp/research/pages_digest.md` before Stage B so a clean offline-only `cmd` synthesis pass can read all sources quickly and format `/tmp/final_report.md`, with automatic model fallback and a Python digest/findings assembler so long runs never end empty.
 - **Live NDJSON observability & checkpoints:** runs `cmd --output-format json` to stream concise tool-call lines (`[r1/2 t04] shell_command: ...`, filtering noisy lifecycle events), logs RAM + free disk every 30 s, checkpoints `in_progress` to Collections after every round, and traps `SIGTERM`/`SIGINT` cleanly.
 - **Citation audit:** records `sources_count`, `verified_urls_count`, `unfetched_urls_in_report`, and a compact `sources` list (up to 200 items) in `research_reports`.
 - **Direct Python MCP handoff:** persists the Collection record *first*, then calls MausBot's `hand_off_task` directly via HTTP JSON-RPC 2.0 (with `User-Agent: ZyteResearchWorker/1.0` to pass Cloudflare) on **every** terminal state (`success`, `partial`, `failed`, `timeout`, `cancelled`, `error`) — eliminating both the Collection 404 race and watchdog wait times.
@@ -43,7 +48,8 @@ On native `linux/amd64`, run `shub image build --version <ver>`. On ARM hosts (A
 Managed via `GET` + `PATCH https://app.zyte.com/api/v2/projects/890284` (`python-scrapinghub`'s `project.settings.set()` returned HTTP `403` for this key). Always `GET` existing settings first so other keys are preserved; see the snippet in [docs/MAINTENANCE.md](docs/MAINTENANCE.md).
 
 - `COMMAND_CODE_API_KEY` (secret): exported to `cmd` subprocesses.
-- `CMD_MODELS` (non-secret): comma-separated fallback chain (`deepseek/deepseek-v4.1-flash,meta/muse-ember-1.1` when unset). Update via **Update Scrapy Cloud Models**.
+- `CMD_MODELS` (non-secret): comma-separated fallback chain for extraction rounds (`deepseek/deepseek-v4.1-flash,meta/muse-ember-1.1` when unset). Update via **Update Scrapy Cloud Models**.
+- `CMD_SYNTH_MODELS` (optional non-secret): comma-separated model chain for Stage B1 synthesis and Stage B2 editorial polish (defaults to `CMD_MODELS` when unset). Update via **Update Scrapy Cloud Models** with `target=CMD_SYNTH_MODELS`.
 - `GITHUB_TOKEN` (optional secret): fine-grained read-only PAT used by `research_fetch.py` for higher GitHub REST API limits.
 - `MAUSBOT_MCP_URL` (optional): publicly reachable HTTP MCP endpoint (`https://mcp.mausbot.com`). Used directly by Python for `hand_off_task` (not exposed to `cmd`).
 - `MAUSBOT_MCP_TOKEN` (optional secret): Bearer token sent on MCP requests when set.
@@ -68,7 +74,8 @@ curl -sS -u "$ZYTE_API_KEY:" https://app.zyte.com/api/run.json \
 - `--rounds`, `--turns-per-round`, `--synth-turns`, `--timeout-min`: Fine-grained overrides for any preset.
 - `--max-turns`: Backward-compatible override.
 - `--callback-bot` (optional): Passed as `to_bot` in MCP `hand_off_task`.
-- `--models` (optional): Comma-separated model list overriding `CMD_MODELS`.
+- `--models` (optional): Comma-separated model list overriding `CMD_MODELS` for extraction rounds.
+- `--synth-models` (optional): Comma-separated model list overriding `CMD_SYNTH_MODELS` for synthesis/polish passes.
 - `--seed-job` (optional): Prior job ID (e.g. `890284/2/3`) to load context from and skip already-fetched URLs.
 - `--refetch-seed` (optional): Re-fetch URLs from `--seed-job` instead of skipping them.
 - `--no-handoff` (optional): Skip calling `hand_off_task`.
@@ -95,7 +102,11 @@ curl -sS -u "$ZYTE_API_KEY:" \
 1. Scrapy Cloud launches `py:research_worker.py` (with `SHUB_JOBAUTH`, `SHUB_SETTINGS`, `MAUSBOT_MCP_URL`, and `MAUSBOT_MCP_TOKEN` stripped from every `cmd` child env).
 2. Optional `--seed-job` loads prior context and seeds `/tmp/research/url_index.json` to avoid redundant scraping.
 3. **Stage A (Extraction rounds):** Each round launches a fresh `cmd --no-session --output-format json` process (`HOME=/tmp/cmd-home-<phase>`, deleted after exit). `cmd` batches URL fetches via `research_fetch.py` (canonical dedup, GitHub REST/raw support, Jina Reader + HTML fallback), saves structured notes in `/tmp/research/findings/round_<r>.md`, updates `/tmp/research/frontier.md`, and optionally writes `/tmp/research/DONE`. Progress checkpoints are written to Collections after every round.
-4. **Stage B (Offline synthesis):** Python pre-builds `/tmp/research/pages_digest.md` from all `ok` sources, then a fresh `cmd --no-session` synthesis pass (no network calls) formats `/tmp/final_report.md` strictly from `pages_digest.md`, `sources.jsonl`, and `findings/*.md`, with fallback across `CMD_MODELS` and a Python digest/findings assembler if every model fails.
+4. **Stage B (3-step offline synthesis & curation):**
+   - **B1 (Synthesis):** Python builds a dynamic `/tmp/research/pages_digest.md` indexing all `ok` sources with scaled excerpts; a fresh `cmd --no-session` pass formats `/tmp/final_report.md` with prose, Top Standout Findings, comparison tables, and noise filtering.
+   - **B2 (Editorial polish):** a fresh offline `cmd` pass polishes prose, tables, and strips remaining filler (with automatic rollback to the B1 draft if shortened/corrupted).
+   - **B3 (Citation normalizer):** Python deterministically renumbers `[1]..[K]`, strips 404s, deduplicates `.html`/`.md` pairs, and emits a clean `## Sources` list.
+   If every synthesis model fails, Python assembles a fallback report from `findings/*.md` / `pages_digest.md`.
 5. **Citation audit:** Compares all URLs in the report against `sources.jsonl` to record `verified_urls_count` and `unfetched_urls_in_report`.
 6. **Stage C (Persist then handoff):** Persists the final record (`success`, `partial`, `timeout`, `max_turns`, `cancelled`, `failed`, or `error`) to `research_reports/<safe_key>` first, then calls MausBot's `hand_off_task` directly from Python with `User-Agent: ZyteResearchWorker/1.0` and exits (`0` for `success`/`partial`/`dry_run`, `1` otherwise).
 

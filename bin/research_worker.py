@@ -227,47 +227,229 @@ def _audit_citations(report_text: str, sources: list):
     return len(verified), unfetched
 
 
+def _dedup_doc_key(canon_url: str) -> str:
+    parsed = urllib.parse.urlsplit(canon_url)
+    path = parsed.path
+    if parsed.netloc == "docs.zyte.com" and path.endswith(".md"):
+        path = path[:-3] + ".html"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+
+
+def _normalize_citations(report_text: str, sources: list) -> str:
+    """Deterministically renumber citations [1..K] and deduplicate/clean ## Sources."""
+    if not report_text or not report_text.strip():
+        return report_text
+
+    # Locate last ## Sources / ## References heading
+    heading_re = re.compile(r"^##\s+(?:Sources|References)\b[^\n]*$", re.IGNORECASE | re.MULTILINE)
+    matches = list(heading_re.finditer(report_text))
+    if not matches:
+        return report_text
+    last_m = matches[-1]
+    body = report_text[: last_m.start()].rstrip()
+    sources_sec = report_text[last_m.end() :]
+
+    by_id = {}
+    ok_urls = {}
+    bad_urls = set()
+    for s in sources:
+        sid = s.get("id")
+        cu = _canonicalize_url(s.get("url", ""))
+        if not cu:
+            continue
+        if s.get("status") == "ok":
+            ok_urls[cu] = (s.get("title") or cu).strip()
+            if sid is not None:
+                by_id[str(sid)] = (cu, (s.get("title") or cu).strip())
+        else:
+            bad_urls.add(cu)
+
+    # Parse existing ## Sources entries: map old_num -> (canon_url, label)
+    old_map = {}
+    line_patterns = [
+        re.compile(r"^\s*\[(\d+)\]\s+(.+?)\s+[—–-]+\s+(https?://\S+)\s*$"),
+        re.compile(r"^\s*(\d+)\.\s+\[([^\]]+)\]\((https?://[^)\s]+)\)\s*$"),
+        re.compile(r"^\s*\[(\d+)\]:\s*(https?://\S+)(?:\s+(.+))?$"),
+        re.compile(r"^\s*\[(\d+)\]\s+\[([^\]]+)\]\((https?://[^)\s]+)\)\s*$"),
+        re.compile(r"^\s*\[(\d+)\]\s+(https?://\S+)\s*$"),
+    ]
+    unnumbered_entries = []
+    for line in sources_sec.splitlines():
+        sline = line.strip()
+        if not sline:
+            continue
+        matched = False
+        for idx, pat in enumerate(line_patterns):
+            m = pat.match(sline)
+            if not m:
+                continue
+            matched = True
+            old_num = m.group(1)
+            if idx in (0, 1, 3):
+                label, url = m.group(2).strip(), _canonicalize_url(m.group(3))
+            elif idx == 2:
+                url = _canonicalize_url(m.group(2))
+                label = (m.group(3) or "").strip() or ok_urls.get(url) or url
+            else:
+                url = _canonicalize_url(m.group(2))
+                label = ok_urls.get(url) or url
+            if url and url not in bad_urls:
+                # If duplicate old_num exists, keep the first valid entry in old_map and preserve extras
+                if old_num not in old_map:
+                    old_map[old_num] = (url, label)
+                else:
+                    unnumbered_entries.append((url, label))
+            break
+        if not matched:
+            m_any = re.search(r"https?://[^\s\)\]>\"'`]+", sline)
+            if m_any:
+                url = _canonicalize_url(m_any.group(0))
+                if url and url not in bad_urls:
+                    unnumbered_entries.append((url, ok_urls.get(url) or url))
+
+    # Build preferred URL per dedup_key (prefer .html over .md on docs.zyte.com)
+    best_url_for_key = {}
+    label_for_key = {}
+    all_candidates = list(old_map.values()) + unnumbered_entries
+    for url, label in all_candidates:
+        dk = _dedup_doc_key(url)
+        cur = best_url_for_key.get(dk)
+        if cur is None or (cur.endswith(".md") and url.endswith(".html")):
+            best_url_for_key[dk] = url
+        if dk not in label_for_key or (label and label != url and label_for_key[dk] == best_url_for_key[dk]):
+            clean_lbl = re.sub(r"\s*\((?:html|md|id)\s*(?:variant)?\)\s*$", "", label, flags=re.IGNORECASE).strip()
+            label_for_key[dk] = clean_lbl or ok_urls.get(url) or url
+
+    def _resolve_old_num(num_str: str):
+        if num_str in old_map:
+            return old_map[num_str]
+        if num_str in by_id:
+            return by_id[num_str]
+        return None
+
+    dk_to_new = {}
+    ordered_keys = []
+
+    def _assign_dk(dk: str, fallback_url: str, fallback_label: str) -> int:
+        if dk in dk_to_new:
+            return dk_to_new[dk]
+        new_id = len(ordered_keys) + 1
+        dk_to_new[dk] = new_id
+        ordered_keys.append(dk)
+        if dk not in best_url_for_key:
+            best_url_for_key[dk] = fallback_url
+        if dk not in label_for_key:
+            label_for_key[dk] = fallback_label
+        return new_id
+
+    # Rewrite inline numeric citation brackets in body (ignore [text](url) and code blocks)
+    cite_re = re.compile(r"\[(\d+(?:\s*[-–,]\s*\d+)*)\](?!\()")
+
+    def _expand_group(raw_group: str):
+        nums = []
+        for part in raw_group.split(","):
+            part = part.strip()
+            m_rng = re.match(r"^(\d+)\s*[-–]\s*(\d+)$", part)
+            if m_rng:
+                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                if 0 <= b - a <= 20:
+                    nums.extend(str(x) for x in range(a, b + 1))
+                else:
+                    nums.extend([str(a), str(b)])
+            elif part.isdigit():
+                nums.append(part)
+        return nums
+
+    def _replace_cite(m):
+        raw_nums = _expand_group(m.group(1))
+        new_ids = []
+        for rn in raw_nums:
+            resolved = _resolve_old_num(rn)
+            if not resolved:
+                continue
+            url, label = resolved
+            if url in bad_urls:
+                continue
+            dk = _dedup_doc_key(url)
+            nid = _assign_dk(dk, url, ok_urls.get(url) or label)
+            if nid not in new_ids:
+                new_ids.append(nid)
+        if not new_ids:
+            return ""
+        new_ids.sort()
+        return "[" + ", ".join(str(x) for x in new_ids) + "]"
+
+    # Avoid mutating fenced code blocks
+    segments = re.split(r"(```[\s\S]*?```)", body)
+    for i in range(0, len(segments), 2):
+        segments[i] = cite_re.sub(_replace_cite, segments[i])
+        segments[i] = re.sub(r"[ \t]+\.", ".", segments[i])
+        segments[i] = re.sub(r"[ \t]+,", ",", segments[i])
+    new_body = "".join(segments).rstrip()
+
+    # Append any valid sources from ## Sources not explicitly referenced inline
+    for url, label in all_candidates:
+        dk = _dedup_doc_key(url)
+        _assign_dk(dk, url, label)
+
+    source_lines = ["## Sources", ""]
+    for idx, dk in enumerate(ordered_keys, start=1):
+        url = best_url_for_key[dk]
+        label = (label_for_key.get(dk) or ok_urls.get(url) or url).replace("[", "(").replace("]", ")")
+        source_lines.append(f"{idx}. [{label}]({url})")
+
+    return new_body + "\n\n" + "\n".join(source_lines).strip() + "\n"
+
+
 def _build_pages_digest(sources: list) -> int:
-    """Create a compact single-file digest of fetched pages so synthesis finishes quickly."""
+    """Create a dynamic single-file digest covering ALL ok sources."""
+    ok_sources = [s for s in sources if s.get("status") == "ok" and Path(s.get("file") or "").is_file()]
     sections = [
-        "# Fetched Source Digest",
-        "",
-        "Compact excerpts from every successfully fetched source on disk. "
-        "Spot-check the referenced `File:` path only when you need exact code or quotes beyond the excerpt.",
+        "# Complete Fetched Source Index",
         "",
     ]
-    total_len = sum(len(s) + 1 for s in sections)
+    for s in ok_sources:
+        sections.append(f"- [{s.get('id', '?')}] {s.get('title') or s.get('url')} — {s.get('url')}")
+    sections.extend(
+        [
+            "",
+            "# Source Excerpts",
+            "",
+            "Compact excerpts scaled to cover every successfully fetched source. "
+            "Spot-check a specific `File:` path only when you need exact code or quotes.",
+            "",
+        ]
+    )
+    index_len = sum(len(x) + 1 for x in sections)
+    remaining_budget = max(15_000, MAX_DIGEST_CHARS - index_len)
+    per_source = max(320, min(MAX_DIGEST_PER_SOURCE, remaining_budget // max(1, len(ok_sources))))
+    total_len = index_len
     included = 0
-    for s in sources:
-        if s.get("status") != "ok":
-            continue
+    for s in ok_sources:
         fpath = Path(s.get("file") or "")
-        if not fpath.is_file():
-            continue
         try:
             raw = fpath.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # Strip leading <!-- Source: ... --> comment line
         raw = re.sub(r"^<!--.*?-->\s*", "", raw, count=1, flags=re.DOTALL)
         excerpt = re.sub(r"\n{3,}", "\n\n", raw).strip()
         excerpt = re.sub(r"[ \t]{2,}", " ", excerpt)
-        if len(excerpt) > MAX_DIGEST_PER_SOURCE:
-            excerpt = excerpt[:MAX_DIGEST_PER_SOURCE].rstrip() + " ..."
+        if len(excerpt) > per_source:
+            excerpt = excerpt[:per_source].rstrip() + " ..."
         block = (
             f"## [{s.get('id', '?')}] {s.get('title') or s.get('url')}\n"
             f"- URL: {s.get('url')}\n"
             f"- File: {fpath}\n\n"
             f"{excerpt}\n\n"
         )
-        if total_len + len(block) > MAX_DIGEST_CHARS:
-            sections.append(f"_Digest capped at {MAX_DIGEST_CHARS} chars; read remaining files directly from `{PAGES_DIR}` if needed._\n")
+        if total_len + len(block) > MAX_DIGEST_CHARS + 2000:
+            sections.append(f"_Digest budget reached; {len(ok_sources) - included} remaining files are in `{PAGES_DIR}`._\n")
             break
         sections.append(block)
         total_len += len(block)
         included += 1
     DIGEST_FILE.write_text("\n".join(sections), encoding="utf-8")
-    print(f"[worker] built pages_digest.md sources={included} chars={total_len}", flush=True)
+    print(f"[worker] built pages_digest.md sources={included}/{len(ok_sources)} per_source={per_source} chars={total_len}", flush=True)
     return included
 
 
@@ -577,7 +759,8 @@ def _build_round_prompt(
             "Mandatory workflow (follow strictly):",
             f"1. **Batch fetch with `research_fetch.py`:** Put 4-10 candidate URLs into `/tmp/research/batch_r{round_num}.txt` (one per line) and run:",
             f"   `research_fetch.py --urls-file /tmp/research/batch_r{round_num}.txt --round {round_num}`",
-            "   - `research_fetch.py` automatically deduplicates URLs against `url_index.json` (printing `[CACHED]` or `[SKIP_PREV_ERR]` without hitting the network), handles GitHub repo metadata + READMEs, formats GitHub API search JSON cleanly into Markdown, and uses Jina Reader with HTML fallback.",
+            "   - `research_fetch.py` automatically deduplicates URLs against `url_index.json`, paces `api.github.com` requests and waits out rate-limit resets when possible, falls back to HTML metadata if the GitHub API is rate-limited, formats GitHub search JSON cleanly, and uses Jina Reader with HTML fallback.",
+            "   - Prioritize high-signal, actively used repositories and official docs. Skip 0-star student homework, coding-challenge submissions, basic tutorials, and NEVER include `manikpruthi/zyte-scrapy-cloud-researcher` (this worker itself).",
             "   - Do NOT loop `curl` one URL per turn. Do NOT retry 403/429/404 URLs. Avoid DuckDuckGo HTML (often returns HTTP 202).",
             "   - For multi-page static HTML crawling you may also use: `scrapy crawl fetch -a urls_file=/tmp/research/batch_r{0}.txt -a outdir=/tmp/research/pages`.".format(round_num),
             "2. **Read smartly to save context & RAM:** Inspect fetched files with `head`, `rg`, `sed`, or short Python snippets; never `cat` entire huge files.",
@@ -595,7 +778,7 @@ def _build_synthesis_prompt(topic: str, goal: str, has_prior: bool, has_digest: 
     pages_n, findings_n, sources_n = _workspace_artifact_counts()
     finding_files = sorted(str(f) for f in FINDINGS_DIR.glob("*.md")) if FINDINGS_DIR.exists() else []
     lines = [
-        "You are executing the DEDICATED OFFLINE SYNTHESIS & FORMATTING PASS.",
+        "You are executing the CURATED SYNTHESIS & WRITING PASS (Stage B1). Write a publication-ready Markdown report directly for a human reader.",
         "",
         f"Topic: {topic}",
         f"Goal: {goal}",
@@ -607,21 +790,44 @@ def _build_synthesis_prompt(topic: str, goal: str, has_prior: bool, has_digest: 
     if has_prior:
         lines.append(f"- Prior job context is at `{PRIOR_FILE}`.")
     if has_digest:
-        lines.append(f"- A pre-built compact digest of all fetched sources is ready at `{DIGEST_FILE}` — read it FIRST in a single call instead of scanning individual raw pages!")
+        lines.append(f"- A pre-built digest covering ALL fetched sources is at `{DIGEST_FILE}` — read it FIRST in a single call instead of scanning individual raw pages!")
     lines.extend(
         [
-            f"- **Fast start (turns 1–2):** Read `{DIGEST_FILE}` (if present), `{FINDINGS_DIR}/*.md` (if non-empty), and `{SOURCES_FILE}`. Spot-check `{PAGES_DIR}/*.md` with `rg`/`head`/`sed` ONLY to verify specific quotes, star counts, or code patterns.",
-            "- Cite ONLY real URLs that actually appear in `sources.jsonl` (or `prior_context.md`). Never invent or guess URLs or numbers.",
-            f"- Write the complete, polished, well-formatted Markdown report directly to `{REPORT_FILE}` WELL BEFORE your turn budget runs out, matching every requirement of the Goal:",
-            "  1. Clear Title",
-            "  2. Executive Summary",
-            "  3. Well-organized thematic sections (tables/lists where helpful) with inline `[n]` citations",
-            "  4. Gaps, Limitations, and Unverified Claims section (honestly flagging any 403/404/429 or missing info)",
-            "  5. `## Sources` section with numbered Markdown links `[n]` matching the inline citations",
+            f"- **Fast start (turns 1–2):** Read `{DIGEST_FILE}` (if present) and `{FINDINGS_DIR}/*.md` (if non-empty). Spot-check `{PAGES_DIR}/*.md` with `rg`/`head`/`sed` ONLY to verify exact quotes, star counts, or code patterns.",
+            "- **Write real, readable prose — NOT telegraphic shorthand or raw note dumps.** Every finding should explain clearly *what it does*, *why it is clever*, and *how to apply it* in complete sentences.",
+            "- **Signal over noise:** EXCLUDE 0-star student homework, coding challenges, trivial tutorials, unrelated projects, and dead 404/archived repos from the main sections. Mention notable removed or relocated repos briefly inside `## Gaps & Limitations` only.",
+            "- **No self-reference:** NEVER cite `manikpruthi/zyte-scrapy-cloud-researcher` (this worker's own repo) as an external example.",
+            "- **Clean sequential citations:** Cite ONLY real `200 OK` URLs from `sources.jsonl` (or `prior_context.md`). Renumber inline citations cleanly `[1]`, `[2]`, ... with each number mapping to ONE unique URL in `## Sources` (no duplicate numbers, no 404 URLs, no duplicate `.html`/`.md` pairs).",
+            f"- Write the complete formatted Markdown report to `{REPORT_FILE}` with this structure:",
+            "  1. `# <Clear Title>`",
+            "  2. `## Executive Summary` (3–5 crisp sentences summarizing the key takeaways)",
+            "  3. `## Top Standout Findings` (the 5–8 strongest discoveries with concrete takeaways + a scannable comparison table)",
+            "  4. Clean thematic deep-dive sections with clickable links `[name](url)` and concise code/config snippets where illuminating",
+            "  5. `## Gaps & Limitations` (honest, concise bullets on 404s, relocations, rate limits, or unverified claims — no internal scratch tags like `[round 6 notes]`)",
+            "  6. `## Sources` (numbered Markdown list `1. [Title](URL)` matching inline `[n]` citations)",
             "- Finish cleanly with a short confirmation once `/tmp/final_report.md` is written.",
         ]
     )
     return "\n".join(lines)
+
+
+def _build_polish_prompt(topic: str, goal: str) -> str:
+    return "\n".join(
+        [
+            "You are executing the EDITORIAL POLISH PASS (Stage B2). **OFFLINE ONLY** — do NOT run network commands.",
+            "",
+            f"Topic: {topic}",
+            f"Goal: {goal}",
+            "",
+            f"Read `{REPORT_FILE}` completely, then edit/rewrite `{REPORT_FILE}` in place to make it truly publication-ready:",
+            "1. Expand any terse/telegraphic fragments or dense note-walls into clear, readable prose and scannable Markdown tables with clean spacing.",
+            "2. Ensure `## Executive Summary` and `## Top Standout Findings` immediately give actionable value before deep dives.",
+            "3. Remove any leftover 0-star student homework/coding-test fluff, unrelated repos, internal scratch artifacts (e.g. `[round 6 notes]`, `404 via jina`), or self-references to `zyte-scrapy-cloud-researcher`.",
+            "4. Keep all verified facts, numbers, star counts, code snippets, and working URLs intact — NEVER invent new URLs or numbers.",
+            "5. Ensure every heading, Markdown link `[text](url)`, table, and `## Sources` entry is cleanly formatted.",
+            "Finish immediately with a 1-line confirmation once `/tmp/final_report.md` is updated.",
+        ]
+    )
 
 
 _QUIET_EVENTS = {
@@ -871,7 +1077,8 @@ def _parse_args(argv=None):
     parser.add_argument("--max-turns", type=int, default=0, help="Backward-compatible turn override")
     parser.add_argument("--timeout-min", type=float, default=0.0, help="Override total job wall-clock timeout (minutes)")
     parser.add_argument("--callback-bot", default="", help="Optional callback bot name for MCP hand_off_task")
-    parser.add_argument("--models", default="", help="Comma-separated model override")
+    parser.add_argument("--models", default="", help="Comma-separated model override for extraction rounds")
+    parser.add_argument("--synth-models", default="", help="Comma-separated model override for synthesis/polish passes")
     parser.add_argument("--seed-job", default="", help="Prior Scrapy Cloud job ID (e.g. 890284/2/3) to build upon")
     parser.add_argument("--refetch-seed", action="store_true", help="Allow re-fetching URLs from --seed-job")
     parser.add_argument("--no-handoff", action="store_true", help="Skip MCP hand_off_task call")
@@ -1005,11 +1212,26 @@ def main(argv=None):
         if not models:
             models = list(DEFAULT_MODELS)
 
+        synth_models = _parse_models(args.synth_models)
+        if not synth_models:
+            try:
+                raw_synth = settings.getlist("CMD_SYNTH_MODELS")
+            except Exception:
+                raw_synth = []
+            synth_models = _parse_models(raw_synth)
+        if not synth_models:
+            synth_models = list(models)
+
+        rate_wait_map = {"quick": 60, "standard": 120, "deep": 1800, "exhaustive": 3700}
+        max_rate_wait = int(min(rate_wait_map.get(args.depth, 120), max(60.0, timeout_s - synth_reserve_s)))
+
         print(f"[worker] COMMAND_CODE_API_KEY present={bool(cc_key)} len={len(cc_key)}", flush=True)
         print(f"[worker] GITHUB_TOKEN present={bool(github_token)} len={len(github_token)}", flush=True)
         print(f"[worker] MAUSBOT_MCP_URL set={bool(mausbot_url)}", flush=True)
         print(f"[worker] MAUSBOT_MCP_TOKEN set={bool(mausbot_token)}", flush=True)
         print(f"[worker] models={models}", flush=True)
+        print(f"[worker] synth_models={synth_models}", flush=True)
+        print(f"[worker] max_rate_wait_s={max_rate_wait}", flush=True)
 
         # Clean workspace for fresh run
         for p in (REPORT_FILE, DONE_FILE):
@@ -1057,6 +1279,7 @@ def main(argv=None):
                     "CI": "1",
                     "NODE_OPTIONS": "--max-old-space-size=512",
                     "SCRAPY_SETTINGS_MODULE": "researcher.settings",
+                    "RESEARCH_MAX_RATE_WAIT": str(max_rate_wait),
                 }
             )
             if github_token:
@@ -1189,15 +1412,19 @@ def main(argv=None):
             elif has_evidence:
                 synth_deadline = max(time.monotonic() + 120.0, overall_deadline)
                 synth_prompt = _build_synthesis_prompt(args.topic, args.goal, PRIOR_FILE.exists(), DIGEST_FILE.exists())
-                # Start synthesis on current active model (or index 0 if exhausted), then fall back through all models
+                # Prefer CMD_SYNTH_MODELS, then any remaining models from CMD_MODELS
                 synth_order = []
-                if active_model_idx < len(models):
-                    synth_order.append(models[active_model_idx])
+                for m in synth_models:
+                    if m not in synth_order:
+                        synth_order.append(m)
+                if active_model_idx < len(models) and models[active_model_idx] not in synth_order:
+                    synth_order.insert(0, models[active_model_idx]) if not args.synth_models and synth_models == models else synth_order.append(models[active_model_idx])
                 for m in models:
                     if m not in synth_order:
                         synth_order.append(m)
 
                 synth_succeeded = False
+                synth_model_used = None
                 for sm in synth_order:
                     if cancelled_event.is_set():
                         break
@@ -1230,19 +1457,70 @@ def main(argv=None):
                     report_text, report_truncated = _read_report()
                     if res["exit_code"] == 0 and report_text.strip():
                         synth_succeeded = True
+                        synth_model_used = sm
                         break
                     if report_text.strip():
                         synth_succeeded = True
+                        synth_model_used = sm
                         round_cut_short = True
                         if not stop_reason_note:
                             stop_reason_note = f"synthesis_rc_{res['exit_code']}"
                         break
                     error_text = f"synthesis failed on {sm}: rc={res['exit_code']} err={res['error']}"
 
+                # Stage B2: Editorial Polish Pass
+                if synth_succeeded and not cancelled_event.is_set() and (synth_deadline - time.monotonic()) > 90.0:
+                    draft_backup = Path("/tmp/final_report.draft.md")
+                    draft_text = report_text
+                    draft_backup.write_text(draft_text, encoding="utf-8")
+                    polish_res = _run_cmd_phase(
+                        phase_label="polish",
+                        model=synth_model_used,
+                        prompt=_build_polish_prompt(args.topic, args.goal),
+                        max_turns=8,
+                        deadline_mono=synth_deadline,
+                        base_child_env=base_child_env,
+                        cancelled_event=cancelled_event,
+                        t0=t0,
+                        update_mem_peak=update_mem_peak,
+                        mem_peak_ref=mem_peak_ref,
+                        active_proc_ref=active_proc_ref,
+                    )
+                    models_tried.append(
+                        {
+                            "phase": "polish",
+                            "model": synth_model_used,
+                            "exit_code": polish_res["exit_code"],
+                            "seconds": polish_res["seconds"],
+                            "subtype": polish_res["subtype"],
+                        }
+                    )
+                    polished_text, polished_trunc = _read_report()
+                    if polished_text.strip() and len(polished_text.strip()) >= max(300, int(len(draft_text.strip()) * 0.35)):
+                        report_text, report_truncated = polished_text, polished_trunc
+                        print(f"[worker] polish pass accepted ({len(draft_text)} -> {len(report_text)} chars)", flush=True)
+                    else:
+                        REPORT_FILE.write_text(draft_text, encoding="utf-8")
+                        report_text = draft_text
+                        print("[worker] polish pass empty or too short; restored B1 draft", flush=True)
+                    try:
+                        draft_backup.unlink()
+                    except OSError:
+                        pass
+
+                # Stage B3: Deterministic Python Citation Normalizer
+                if synth_succeeded and report_text.strip():
+                    before_len = len(report_text)
+                    report_text = _normalize_citations(report_text, _load_sources_list())
+                    REPORT_FILE.write_text(report_text, encoding="utf-8")
+                    print(f"[worker] normalized citations ({before_len} -> {len(report_text)} chars)", flush=True)
+
                 if synth_succeeded:
-                    status = "partial" if (round_cut_short or all_rounds_failed or not DONE_FILE.exists() and rounds_completed < rounds_planned) else "success"
+                    coverage_complete = (rounds_completed >= rounds_planned or DONE_FILE.exists()) and not all_rounds_failed and stop_reason_note != "time_budget_cutoff"
+                    status = "success" if coverage_complete else "partial"
                     if status == "success":
                         error_text = None
+                        exit_code = 0
                     else:
                         error_text = f"Completed with partial coverage ({stop_reason_note or 'incomplete rounds'})."
                 elif cancelled_event.is_set():
