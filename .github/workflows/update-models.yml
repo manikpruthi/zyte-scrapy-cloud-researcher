@@ -1,0 +1,87 @@
+name: Update Scrapy Cloud Models
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Model fallback chain preset for CMD_MODELS"
+        required: true
+        type: choice
+        default: default-deepseek-ember
+        options:
+          - default-deepseek-ember
+          - free-models
+          - custom
+      custom_models:
+        description: "Comma-separated model IDs when preset=custom (never paste API keys or tokens here)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  update-models:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_ID: "890284"
+    steps:
+      - name: Update CMD_MODELS via Zyte v2 API
+        env:
+          SHUB_APIKEY: ${{ secrets.SHUB_APIKEY }}
+          INPUT_PRESET: ${{ inputs.preset }}
+          INPUT_CUSTOM_MODELS: ${{ inputs.custom_models }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+
+          presets = {
+              "default-deepseek-ember": "deepseek/deepseek-v4.1-flash,meta/muse-ember-1.1",
+              "free-models": "reflection/beam-contributor:free,stealth/glyph-cluster:free,recursive/flint-v1.1:free",
+          }
+
+          preset = os.environ["INPUT_PRESET"].strip()
+          if preset == "custom":
+              new_models = ",".join(m.strip() for m in os.environ.get("INPUT_CUSTOM_MODELS", "").split(",") if m.strip())
+              if not new_models:
+                  raise SystemExit("preset=custom requires non-empty custom_models")
+          elif preset in presets:
+              new_models = presets[preset]
+          else:
+              raise SystemExit(f"Unknown preset: {preset!r}")
+
+          apikey = os.environ.get("SHUB_APIKEY", "").strip()
+          if not apikey:
+              raise SystemExit("SHUB_APIKEY secret is not configured")
+
+          project = os.environ["PROJECT_ID"]
+          url = f"https://app.zyte.com/api/v2/projects/{project}"
+          auth = base64.b64encode(f"{apikey}:".encode()).decode()
+
+          # GET first so existing settings (COMMAND_CODE_API_KEY, MAUSBOT_MCP_URL, etc.) are preserved.
+          get_req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
+          with urllib.request.urlopen(get_req, timeout=30) as resp:
+              data = json.loads(resp.read().decode())
+
+          settings = dict(data.get("settings") or {})
+          settings["CMD_MODELS"] = new_models
+
+          payload = json.dumps({"settings": settings}).encode()
+          patch_req = urllib.request.Request(
+              url,
+              data=payload,
+              method="PATCH",
+              headers={
+                  "Authorization": f"Basic {auth}",
+                  "Content-Type": "application/json",
+              },
+          )
+          with urllib.request.urlopen(patch_req, timeout=30) as resp:
+              status = resp.status
+              updated = json.loads(resp.read().decode())
+
+          print(f"HTTP {status}")
+          print(f"settings keys: {sorted((updated.get('settings') or {}).keys())}")
+          print(f"CMD_MODELS={new_models}")
+          PY

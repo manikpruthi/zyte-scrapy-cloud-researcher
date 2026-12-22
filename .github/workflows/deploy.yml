@@ -1,0 +1,213 @@
+name: Build & Deploy to Scrapy Cloud
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - requirements.txt
+      - setup.py
+      - scrapinghub.yml
+      - scrapy.cfg
+      - "bin/**"
+      - "researcher/**"
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
+    inputs:
+      image_version:
+        description: "Optional Scrapy Cloud image version tag (defaults to <setup.py version>-r<run_number>)"
+        required: false
+        type: string
+        default: ""
+      command_code_version:
+        description: "Optional command-code npm version override (e.g. 1.101.0 or latest; blank uses Dockerfile default)"
+        required: false
+        type: string
+        default: ""
+      no_cache:
+        description: "Pull fresh base images and rebuild without Docker cache (updates apt/pip)"
+        required: false
+        type: boolean
+        default: false
+      run_dry_run:
+        description: "Run a post-deploy --dry-run job on Scrapy Cloud to verify plumbing"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scrapy-cloud-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_ID: "890284"
+      IMAGE_REPO: images.scrapinghub.com/project/890284
+      DOCKER_DEFAULT_PLATFORM: linux/amd64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compute image version
+        env:
+          INPUT_IMAGE_VERSION: ${{ inputs.image_version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          override = os.environ.get("INPUT_IMAGE_VERSION", "").strip()
+          if override:
+              if not re.fullmatch(r"[A-Za-z0-9._-]+", override):
+                  raise SystemExit(f"Invalid image_version: {override!r}")
+              version = override
+          else:
+              text = open("setup.py", encoding="utf-8").read()
+              m = re.search(r'version\s*=\s*["\']([^"\']+)["\']', text)
+              if not m:
+                  raise SystemExit("Could not parse version from setup.py")
+              version = f"{m.group(1)}-r{os.environ['GITHUB_RUN_NUMBER']}"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"IMAGE_VERSION={version}\n")
+          print(f"IMAGE_VERSION={version}")
+          PY
+
+      - name: Build linux/amd64 Docker image
+        env:
+          INPUT_CMD_VERSION: ${{ inputs.command_code_version }}
+          INPUT_NO_CACHE: ${{ inputs.no_cache }}
+        run: |
+          args=(buildx build --platform linux/amd64 --load -t "${IMAGE_REPO}:${IMAGE_VERSION}")
+          if [ "${INPUT_NO_CACHE}" = "true" ]; then
+            args+=(--pull --no-cache)
+          fi
+          if [ -n "${INPUT_CMD_VERSION}" ]; then
+            if ! printf '%s' "${INPUT_CMD_VERSION}" | grep -Eq '^[A-Za-z0-9._+-]+$'; then
+              echo "Invalid command_code_version" >&2
+              exit 1
+            fi
+            args+=(--build-arg "COMMAND_CODE_VERSION=${INPUT_CMD_VERSION}")
+          fi
+          args+=(.)
+          docker "${args[@]}"
+
+      - name: Run container smoke tests
+        run: |
+          docker run --rm --platform linux/amd64 -i "${IMAGE_REPO}:${IMAGE_VERSION}" sh -s <<'EOF'
+          set -e
+          echo "uname=$(uname -m)"
+          test "$(uname -m)" = "x86_64"
+          echo "node=$(node --version)"
+          echo "cmd=$(cmd --version)"
+          python - <<'PY'
+          import importlib.metadata as m
+          eps = [e.value for e in m.entry_points(group="scrapy") if e.name == "settings"]
+          print(f"entry_points={eps}")
+          assert eps == ["researcher.settings"], eps
+          PY
+          test -x /usr/local/bin/research_worker.py
+          test -x /usr/local/bin/cmd
+          research_worker.py --topic t --goal g --dry-run | tee /tmp/dry.out
+          grep -q "RESULT status=dry_run" /tmp/dry.out
+          scrapy crawl fetch -a urls=https://example.com -a outdir=/tmp/p
+          test -n "$(ls -A /tmp/p)"
+          ls -la /tmp/p
+          EOF
+
+      - name: Install shub
+        run: pip install --no-cache-dir shub==2.19.1
+
+      - name: Test, push, and deploy image via shub
+        env:
+          SHUB_APIKEY: ${{ secrets.SHUB_APIKEY }}
+        run: |
+          test -n "${SHUB_APIKEY}" || { echo "SHUB_APIKEY secret is not configured" >&2; exit 1; }
+          # IMPORTANT: Do NOT pass -v/--verbose to shub; verbose mode echoes project_settings and pull_auth_config.
+          shub image test --version "${IMAGE_VERSION}"
+          shub image push --version "${IMAGE_VERSION}"
+          shub image deploy --version "${IMAGE_VERSION}"
+
+      - name: Post-deploy live dry-run check
+        if: ${{ github.event_name == 'push' || inputs.run_dry_run }}
+        env:
+          SHUB_APIKEY: ${{ secrets.SHUB_APIKEY }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, time, urllib.parse, urllib.request, urllib.error
+
+          apikey = os.environ["SHUB_APIKEY"].strip()
+          project = os.environ["PROJECT_ID"]
+          expected_version = os.environ["IMAGE_VERSION"]
+          auth = base64.b64encode(f"{apikey}:".encode()).decode()
+          headers = {"Authorization": f"Basic {auth}"}
+
+          form = urllib.parse.urlencode({
+              "project": project,
+              "spider": "py:research_worker.py",
+              "cmd_args": '--topic "ci-deploy-check" --goal "dry run" --dry-run',
+          }).encode()
+          req = urllib.request.Request("https://app.zyte.com/api/run.json", data=form, headers=headers, method="POST")
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              run_data = json.loads(resp.read().decode())
+          if run_data.get("status") != "ok" or not run_data.get("jobid"):
+              raise SystemExit(f"Unexpected run.json response: {run_data}")
+
+          jobid = run_data["jobid"]
+          safe_key = jobid.replace("/", "_")
+          print(f"Queued dry-run jobid={jobid} safe_key={safe_key}")
+
+          list_url = f"https://app.zyte.com/api/jobs/list.json?project={urllib.parse.quote(project)}&job={urllib.parse.quote(jobid)}"
+          deadline = time.monotonic() + 300
+          job = None
+          while time.monotonic() < deadline:
+              req = urllib.request.Request(list_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode())
+              jobs = data.get("jobs") or []
+              if jobs:
+                  job = jobs[0]
+                  state = job.get("state")
+                  print(f"Poll jobid={jobid} state={state} version={job.get('version')}")
+                  if state == "finished":
+                      break
+              time.sleep(10)
+
+          if not job or job.get("state") != "finished":
+              raise SystemExit(f"Dry-run job {jobid} did not finish within 5 minutes")
+          if job.get("close_reason") != "finished":
+              raise SystemExit(f"Unexpected close_reason={job.get('close_reason')} for {jobid}")
+          if job.get("version") != expected_version:
+              raise SystemExit(f"Expected version={expected_version}, got {job.get('version')}")
+
+          col_url = f"https://storage.zyte.com/collections/{project}/s/research_reports/{safe_key}"
+          record = None
+          for attempt in range(6):
+              try:
+                  req = urllib.request.Request(col_url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      record = json.loads(resp.read().decode())
+                  break
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 404 and attempt < 5:
+                      time.sleep(5)
+                      continue
+                  raise
+          if record.get("status") != "dry_run":
+              raise SystemExit(f"Unexpected collection record status={record.get('status')}")
+
+          print(
+              f"OK jobid={jobid} version={job.get('version')} "
+              f"close_reason={job.get('close_reason')} "
+              f"record_status={record.get('status')} "
+              f"mem_peak_mb={record.get('mem_peak_mb')}"
+          )
+          PY

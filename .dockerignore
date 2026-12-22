@@ -1,0 +1,10 @@
+.git
+__pycache__
+*.pyc
+*.egg-info
+build
+dist
+docs
+README.md
+LICENSE
+.mcp.json
