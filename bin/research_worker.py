@@ -1,29 +1,48 @@
 #!/usr/bin/env python
-"""Autonomous research worker running Command Code CLI (cmd) on Zyte Scrapy Cloud."""
+"""Multi-round disk-backed deep research worker running Command Code CLI (cmd) on Zyte Scrapy Cloud."""
 
 import argparse
 import collections
 import datetime as dt
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 WORKSPACE_DIR = Path("/tmp/research")
 PAGES_DIR = WORKSPACE_DIR / "pages"
-NOTES_FILE = WORKSPACE_DIR / "notes.md"
+FINDINGS_DIR = WORKSPACE_DIR / "findings"
+INDEX_FILE = WORKSPACE_DIR / "url_index.json"
+SOURCES_FILE = WORKSPACE_DIR / "sources.jsonl"
+FRONTIER_FILE = WORKSPACE_DIR / "frontier.md"
+PRIOR_FILE = WORKSPACE_DIR / "prior_context.md"
+DONE_FILE = WORKSPACE_DIR / "DONE"
 REPORT_FILE = Path("/tmp/final_report.md")
-CMD_HOME_DIR = Path("/tmp/cmd-home")
-MCP_FILE = WORKSPACE_DIR / ".mcp.json"
 
 COLLECTION_TYPE = "s"
 COLLECTION_NAME = "research_reports"
 DEFAULT_MODELS = ["deepseek/deepseek-v4.1-flash", "meta/muse-ember-1.1"]
 MAX_REPORT_BYTES = 900_000
 HEARTBEAT_INTERVAL_S = 30
+USER_AGENT = "ZyteResearchWorker/1.0"
+
+DEPTH_PROFILES = {
+    "quick": {"rounds": 1, "turns_per_round": 25, "synth_turns": 8, "timeout_min": 30.0, "target_sources": "3-6"},
+    "standard": {"rounds": 2, "turns_per_round": 30, "synth_turns": 10, "timeout_min": 60.0, "target_sources": "6-12"},
+    "deep": {"rounds": 4, "turns_per_round": 35, "synth_turns": 12, "timeout_min": 180.0, "target_sources": "12-25"},
+    "exhaustive": {"rounds": 6, "turns_per_round": 40, "synth_turns": 15, "timeout_min": 360.0, "target_sources": "25-50+"},
+}
+
+TRACKING_PARAMS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref_src", "ref_url", "si"}
 
 
 class _FallbackSettings:
@@ -36,6 +55,31 @@ class _FallbackSettings:
 
 def _utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonicalize_url(url: str) -> str:
+    raw = (url or "").strip().rstrip(".,);]>'\"")
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = (parsed.scheme or "https").lower()
+    netloc = (parsed.netloc or "").lower()
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    path = parsed.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    filtered = [
+        (k, v)
+        for k, v in query_items
+        if k.lower() not in TRACKING_PARAMS and not k.lower().startswith("utm_")
+    ]
+    filtered.sort()
+    query = urllib.parse.urlencode(filtered, doseq=True)
+    return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
 
 
 def _load_settings():
@@ -95,6 +139,14 @@ def _read_mem_mb():
     return to_mb(cur), to_mb(peak), limit_mb
 
 
+def _read_disk_free_mb() -> float:
+    try:
+        target = WORKSPACE_DIR if WORKSPACE_DIR.exists() else Path("/tmp")
+        return round(shutil.disk_usage(target).free / (1024 * 1024), 1)
+    except OSError:
+        return -1.0
+
+
 def _read_report():
     if not REPORT_FILE.exists():
         return "", False
@@ -108,68 +160,167 @@ def _read_report():
     return data.decode("utf-8", errors="replace"), truncated
 
 
-def _build_prompt(
-    topic: str,
-    goal: str,
-    job_key: str,
-    safe_key: str,
-    project_id: str,
-    callback_bot: str,
-    max_turns: int,
-    mcp_configured: bool,
-) -> str:
-    lines = [
-        "You are an autonomous research worker running inside a browserless Linux container with a strict 1 GB RAM limit and ~2.5 GB disk under /tmp.",
-        "",
-        f"Topic: {topic}",
-        f"Goal: {goal}",
-        f"Job ID: {job_key or 'local'}",
-    ]
-    if callback_bot:
-        lines.append(f"Callback Bot: {callback_bot}")
-    lines.extend(
-        [
-            f"Turn budget: {max_turns} turns. Finish well within this budget.",
-            "",
-            "Rules:",
-            "- Browserless fetching ONLY. Do NOT use browsers, Playwright, or Chromium.",
-            f"- Store all fetched pages and scratch notes under {WORKSPACE_DIR} (pages in {PAGES_DIR}, notes in {NOTES_FILE}).",
-            '- To discover sources, run: curl -sL --max-time 30 "https://html.duckduckgo.com/html/?q=<url-encoded-query>" -o /tmp/research/pages/search_1.html and extract URLs with grep/python.',
-            '- To read a webpage cleanly as Markdown, run: curl -sL --max-time 40 "https://r.jina.ai/<URL>" -o /tmp/research/pages/<name>.md',
-            '- Or fetch multiple URLs with the local Scrapy spider (works from any dir): scrapy crawl fetch -a urls="https://url1,https://url2" -a outdir=/tmp/research/pages',
-            "- Keep context and RAM small: inspect large files with head, sed, grep, or short python snippets; never cat entire huge files.",
-            "- Gather and verify 3 to 8 strong, authoritative sources.",
-            f"- Write the final cited Markdown report to {REPORT_FILE}. Include:",
-            "  1. Title",
-            "  2. Executive summary",
-            "  3. Findings with inline [n] citations",
-            "  4. A `## Sources` section listing numbered Markdown links/URLs matching [n]",
-        ]
-    )
-    if mcp_configured:
-        lines.extend(
-            [
-                "",
-                "Final handoff (MCP):",
-                "- After writing /tmp/final_report.md, inspect the schema of the `mausbot` MCP server's `hand_off_task` tool and call it with:",
-                "  - summary (<= 1500 chars)",
-                f"  - job_id: {job_key}",
-                f"  - collection_key: {safe_key}",
-                f"  - collection_name: {COLLECTION_NAME}",
-                f"  - project_id: {project_id}",
-                f"  - callback_bot: {callback_bot or ''}",
-            ]
+def _load_url_index() -> dict:
+    if not INDEX_FILE.exists():
+        return {}
+    try:
+        data = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _load_sources_list() -> list:
+    by_url = {}
+    if INDEX_FILE.exists():
+        for canon, entry in _load_url_index().items():
+            if isinstance(entry, dict):
+                by_url[canon] = entry
+    if SOURCES_FILE.exists():
+        for line in SOURCES_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get("url"):
+                    by_url[entry["url"]] = entry
+            except Exception:
+                continue
+    return sorted(by_url.values(), key=lambda e: int(e.get("id", 0) or 0))
+
+
+def _compact_sources_for_record(sources: list) -> list:
+    out = []
+    for s in sources[:200]:
+        out.append(
+            {
+                "url": s.get("url", ""),
+                "title": (s.get("title") or "")[:160],
+                "http_code": s.get("http_code", 0),
+                "status": s.get("status", ""),
+            }
         )
-    lines.extend(["", "When done, print a brief completion confirmation."])
-    return "\n".join(lines)
+    return out
 
 
-def _persist_record(record: dict) -> None:
+def _workspace_artifact_counts():
+    pages = len(list(PAGES_DIR.glob("*"))) if PAGES_DIR.exists() else 0
+    findings = len(list(FINDINGS_DIR.glob("*.md"))) if FINDINGS_DIR.exists() else 0
+    sources = len(_load_sources_list())
+    return pages, findings, sources
+
+
+def _audit_citations(report_text: str, sources: list):
+    fetched_ok = {_canonicalize_url(s.get("url", "")) for s in sources if s.get("status") == "ok" and s.get("url")}
+    cited_raw = re.findall(r"https?://[^\s\)\]>\"'`]+", report_text or "")
+    cited = set()
+    for u in cited_raw:
+        c = _canonicalize_url(u)
+        if c:
+            cited.add(c)
+    verified = sorted(cited & fetched_ok)
+    unfetched = sorted(cited - fetched_ok)[:25]
+    return len(verified), unfetched
+
+
+def _assemble_fallback_report(topic: str, goal: str, sources: list, reason: str) -> str:
+    parts = [
+        f"# {topic}",
+        "",
+        f"> **Note:** Automated final synthesis did not complete ({reason}). "
+        "Below is the raw compiled evidence extracted across research rounds so no work is lost.",
+        "",
+        f"**Original Goal:** {goal}",
+        "",
+    ]
+    finding_files = sorted(FINDINGS_DIR.glob("*.md")) if FINDINGS_DIR.exists() else []
+    if finding_files:
+        parts.append("## Extracted Round Findings")
+        parts.append("")
+        for ff in finding_files:
+            content = ff.read_text(encoding="utf-8", errors="replace").strip()
+            if content:
+                parts.append(f"### {ff.stem}")
+                parts.append("")
+                parts.append(content)
+                parts.append("")
+    ok_sources = [s for s in sources if s.get("status") == "ok"]
+    if ok_sources:
+        parts.append("## Sources")
+        parts.append("")
+        for i, s in enumerate(ok_sources[:100], start=1):
+            label = (s.get("title") or s.get("url") or "source").strip()
+            parts.append(f"{i}. [{label}]({s['url']})")
+    return "\n".join(parts).strip() + "\n"
+
+
+def _seed_from_prior_job(seed_job: str, refetch_seed: bool) -> None:
+    if not os.environ.get("SHUB_JOBKEY"):
+        print(f"[worker] local run: cannot fetch --seed-job {seed_job}", flush=True)
+        return
+    safe = seed_job.strip().replace("/", "_")
+    try:
+        from sh_scrapy.hsref import hsref
+
+        col = hsref.client.get_project(str(hsref.projectid)).collections.new_store(COLLECTION_NAME)
+        prior = col.get(safe)
+        if not prior:
+            print(f"[worker] --seed-job {seed_job} ({safe}) not found in {COLLECTION_NAME}", flush=True)
+            return
+        if isinstance(prior, bytes):
+            prior = json.loads(prior.decode("utf-8", errors="replace"))
+        elif isinstance(prior, str):
+            prior = json.loads(prior)
+        prior_report = (prior.get("report") or "").strip()
+        prior_lines = [
+            f"# Prior Research Context (job {seed_job})",
+            "",
+            f"- Prior topic: {prior.get('topic', '')}",
+            f"- Prior status: {prior.get('status', '')}",
+            f"- Prior sources count: {prior.get('sources_count', len(prior.get('sources') or []))}",
+            "",
+            prior_report[:40_000],
+        ]
+        PRIOR_FILE.write_text("\n".join(prior_lines) + "\n", encoding="utf-8")
+        seeded = 0
+        if not refetch_seed:
+            idx = _load_url_index()
+            for s in prior.get("sources") or []:
+                url = _canonicalize_url(s.get("url", ""))
+                if not url or url in idx:
+                    continue
+                idx[url] = {
+                    "id": len(idx) + 1,
+                    "url": url,
+                    "orig_url": s.get("url", url),
+                    "title": (s.get("title") or "")[:160],
+                    "status": s.get("status", "ok"),
+                    "http_code": s.get("http_code", 200),
+                    "file": "(from prior job)",
+                    "chars": 0,
+                    "truncated": False,
+                    "round": 0,
+                    "fetched_at": "",
+                    "error": "",
+                }
+                seeded += 1
+            if seeded:
+                tmp = INDEX_FILE.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(idx, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(tmp, INDEX_FILE)
+        print(f"[worker] loaded --seed-job {seed_job}: prior_report_chars={len(prior_report)} seeded_urls={seeded}", flush=True)
+    except Exception as exc:
+        print(f"[worker] warning: failed to load --seed-job {seed_job}: {type(exc).__name__}: {exc}", flush=True)
+
+
+def _persist_record(record: dict, label: str = "final") -> None:
     job_key = os.environ.get("SHUB_JOBKEY", "")
     if not job_key:
-        preview = {k: v for k, v in record.items() if k != "report"}
+        preview = {k: v for k, v in record.items() if k not in ("report", "sources")}
         preview["report_bytes"] = len((record.get("report") or "").encode("utf-8"))
-        print(f"[worker] local run (no SHUB_JOBKEY); skipping collection write: {json.dumps(preview)}", flush=True)
+        preview["sources_len"] = len(record.get("sources") or [])
+        print(f"[worker] local run (no SHUB_JOBKEY); skipping {label} collection write: {json.dumps(preview)}", flush=True)
         return
 
     from sh_scrapy.hsref import hsref
@@ -182,41 +333,449 @@ def _persist_record(record: dict) -> None:
             col = hsref.client.get_project(str(hsref.projectid)).collections.new_store(COLLECTION_NAME)
             col.set(record)
             print(
-                f"[worker] persisted record key={record['_key']} collection={COLLECTION_NAME} "
-                f"type={COLLECTION_TYPE} attempt={attempt}",
+                f"[worker] persisted {label} record key={record['_key']} status={record['status']} "
+                f"collection={COLLECTION_NAME} type={COLLECTION_TYPE} attempt={attempt}",
                 flush=True,
             )
             return
         except Exception as exc:
             last_exc = exc
             print(
-                f"[worker] collection persist attempt {attempt} failed: {type(exc).__name__}: {exc}",
+                f"[worker] collection {label} persist attempt {attempt} failed: {type(exc).__name__}: {exc}",
                 flush=True,
             )
-    raise RuntimeError(f"Failed to persist collection record after retries: {last_exc}")
+    raise RuntimeError(f"Failed to persist {label} collection record after retries: {last_exc}")
 
 
-def _stream_reader(pipe, prefix: str, tail: collections.deque):
-    try:
-        for line in iter(pipe.readline, ""):
-            cleaned = line.rstrip("\r\n")
-            tail.append(cleaned)
-            print(f"[{prefix}] {cleaned}", flush=True)
-    finally:
+def _send_mcp_handoff(
+    mcp_url: str,
+    mcp_token: str,
+    record: dict,
+    project_id: str,
+) -> tuple:
+    """Directly invoke MausBot's hand_off_task tool via HTTP JSON-RPC 2.0.
+
+    Returns (ok: bool, info: str).
+    """
+    status = record["status"]
+    job_key = record.get("job_key") or record["_key"]
+    safe_key = record["_key"]
+    topic = record.get("topic") or ""
+    callback_bot = record.get("callback_bot") or ""
+    report_text = record.get("report") or ""
+    err_text = record.get("error") or ""
+
+    if status in ("success", "partial"):
+        summary = re.sub(r"\n{3,}", "\n\n", report_text.strip())[:1500]
+        task_text = (
+            f"Scrapy Cloud research job {job_key} finished with status={status}.\n"
+            f"Topic: {topic}\n"
+            f"1. Mark job {job_key} completed and cancel its 30-minute watchdog probe.\n"
+            f"2. Fetch the full report from Scrapy Cloud Collections:\n"
+            f"   GET https://storage.zyte.com/collections/{project_id}/s/{COLLECTION_NAME}/{safe_key}\n"
+            f"3. Verify claims against the original goal (verified_urls={record.get('verified_urls_count', 0)}, "
+            f"sources_fetched={record.get('sources_count', 0)}, report_truncated={record.get('report_truncated', False)}).\n"
+            f"4. Present the verified report clearly to Manik."
+        )
+        context_text = json.dumps(
+            {
+                "job_id": job_key,
+                "collection_key": safe_key,
+                "collection_name": COLLECTION_NAME,
+                "project_id": project_id,
+                "status": status,
+                "depth": record.get("depth"),
+                "rounds_completed": record.get("rounds_completed"),
+                "rounds_planned": record.get("rounds_planned"),
+                "sources_count": record.get("sources_count"),
+                "verified_urls_count": record.get("verified_urls_count"),
+                "duration_s": record.get("duration_s"),
+                "mem_peak_mb": record.get("mem_peak_mb"),
+                "model_used": record.get("model_used"),
+                "summary": summary,
+            },
+            indent=2,
+        )
+    else:
+        task_text = (
+            f"Scrapy Cloud research job {job_key} ended with status={status} (exit_code={record.get('exit_code')}).\n"
+            f"Topic: {topic}\n"
+            f"1. Mark job {job_key} completed and cancel its 30-minute watchdog probe.\n"
+            f"2. Fetch the Collection record and logs:\n"
+            f"   GET https://storage.zyte.com/collections/{project_id}/s/{COLLECTION_NAME}/{safe_key}\n"
+            f"   GET https://storage.zyte.com/logs/{job_key}?format=text\n"
+            f"3. Report the clear failure reason to Manik."
+        )
+        context_text = json.dumps(
+            {
+                "job_id": job_key,
+                "collection_key": safe_key,
+                "collection_name": COLLECTION_NAME,
+                "project_id": project_id,
+                "status": status,
+                "exit_code": record.get("exit_code"),
+                "duration_s": record.get("duration_s"),
+                "mem_peak_mb": record.get("mem_peak_mb"),
+                "model_used": record.get("model_used"),
+                "error": err_text[:4000],
+            },
+            indent=2,
+        )
+
+    arguments = {
+        "task": task_text[:8000],
+        "from": "Zyte Scrapy Cloud Research Worker",
+        "context": context_text[:16000],
+    }
+    if callback_bot:
+        arguments["to_bot"] = callback_bot
+
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "hand_off_task",
+                "arguments": arguments,
+            },
+        }
+    ).encode("utf-8")
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if mcp_token:
+        headers["Authorization"] = f"Bearer {mcp_token}"
+
+    last_info = ""
+    for attempt, delay in enumerate((0, 2, 5, 10), start=1):
+        if delay:
+            time.sleep(delay)
+        req = urllib.request.Request(mcp_url, data=payload, headers=headers, method="POST")
         try:
-            pipe.close()
-        except Exception:
-            pass
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read().decode("utf-8", errors="replace")[:500]
+                is_err = '"isError":true' in body or '"isError": true' in body
+                print(
+                    f"[worker] handoff attempt={attempt} http={resp.status} is_error={is_err} body={body}",
+                    flush=True,
+                )
+                return (not is_err), f"http={resp.status} is_error={is_err} body={body[:200]}"
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read(500).decode("utf-8", errors="replace")
+            last_info = f"http={exc.code} body={err_body[:200]}"
+            print(f"[worker] handoff attempt={attempt} failed: {last_info}", flush=True)
+            if 400 <= exc.code < 500:
+                return False, last_info
+        except Exception as exc:
+            last_info = f"{type(exc).__name__}: {exc}"
+            print(f"[worker] handoff attempt={attempt} failed: {last_info}", flush=True)
+    return False, last_info
+
+
+def _build_round_prompt(
+    topic: str,
+    goal: str,
+    round_num: int,
+    total_rounds: int,
+    turns_budget: int,
+    target_sources: str,
+    has_github_token: bool,
+) -> str:
+    pages_n, findings_n, sources_n = _workspace_artifact_counts()
+    finding_files = sorted(f.name for f in FINDINGS_DIR.glob("*.md")) if FINDINGS_DIR.exists() else []
+    frontier_preview = ""
+    if FRONTIER_FILE.exists():
+        frontier_preview = FRONTIER_FILE.read_text(encoding="utf-8", errors="replace").strip()[:2500]
+    prior_note = (
+        f"- Prior job context is available at `{PRIOR_FILE}` (and its URLs are already seeded in `{INDEX_FILE}` so you will not re-scrape them)."
+        if PRIOR_FILE.exists()
+        else "- No prior job context."
+    )
+    gh_note = (
+        "- `GITHUB_TOKEN` is available in your env (authenticated GitHub REST API rate limits apply)."
+        if has_github_token
+        else "- `GITHUB_TOKEN` is NOT set (unauthenticated GitHub Search API is heavily rate-limited to 10 req/min). Prefer `research_fetch.py` on `github.com/<owner>/<repo>` URLs and `raw.githubusercontent.com` URLs over spamming `api.github.com/search`."
+    )
+    lines = [
+        f"You are executing EXTRACTION ROUND {round_num} of {total_rounds} for an autonomous deep research job (browserless Linux, 1 GB RAM, 2.5 GB disk under /tmp).",
+        "",
+        f"Topic: {topic}",
+        f"Goal: {goal}",
+        f"Target breadth for full job: {target_sources} authoritative sources.",
+        f"Turn budget for this round: {turns_budget} turns. (A dedicated offline synthesis round runs after extraction, so focus on thorough extraction and saving structured notes to disk.)",
+        "",
+        "Current workspace state:",
+        f"- Cached pages in `{PAGES_DIR}`: {pages_n}",
+        f"- Indexed URLs in `{INDEX_FILE}` / `{SOURCES_FILE}`: {sources_n}",
+        f"- Existing findings files: {finding_files or 'none yet'}",
+        prior_note,
+        gh_note,
+    ]
+    if frontier_preview:
+        lines.extend(["", "Open frontier from previous round:", frontier_preview])
+    lines.extend(
+        [
+            "",
+            "Mandatory workflow (follow strictly):",
+            f"1. **Batch fetch with `research_fetch.py`:** Put 4-10 candidate URLs into `/tmp/research/batch_r{round_num}.txt` (one per line) and run:",
+            f"   `research_fetch.py --urls-file /tmp/research/batch_r{round_num}.txt --round {round_num}`",
+            "   - `research_fetch.py` automatically deduplicates URLs against `url_index.json` (printing `[CACHED]` or `[SKIP_PREV_ERR]` without hitting the network), handles GitHub repo metadata + READMEs, formats GitHub API search JSON cleanly into Markdown, and uses Jina Reader with HTML fallback.",
+            "   - Do NOT loop `curl` one URL per turn. Do NOT retry 403/429/404 URLs. Avoid DuckDuckGo HTML (often returns HTTP 202).",
+            "   - For multi-page static HTML crawling you may also use: `scrapy crawl fetch -a urls_file=/tmp/research/batch_r{0}.txt -a outdir=/tmp/research/pages`.".format(round_num),
+            "2. **Read smartly to save context & RAM:** Inspect fetched files with `head`, `rg`, `sed`, or short Python snippets; never `cat` entire huge files.",
+            f"3. **Save structured evidence:** Before your turns run out, write/update `{FINDINGS_DIR}/round_{round_num}.md` with concrete extracted facts, metrics, repo names, star counts, techniques, quotes, and exact source URLs (including `[id]` from `sources.jsonl`).",
+            f"4. **Update frontier:** Update `{FRONTIER_FILE}` with unanswered questions, gaps, and specific next candidate URLs for Round {round_num + 1}.",
+            f"5. **Early stop:** If `{FINDINGS_DIR}` already thoroughly answers the goal with strong verified sources, create `{DONE_FILE}` with a 1-2 line summary explaining why extraction is complete.",
+            "",
+            "Do NOT write `/tmp/final_report.md` in this round unless Round {0} is the final step; the dedicated synthesis pass handles final formatting. Print a concise round summary when finished.".format(total_rounds),
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _build_synthesis_prompt(topic: str, goal: str, has_prior: bool) -> str:
+    pages_n, findings_n, sources_n = _workspace_artifact_counts()
+    finding_files = sorted(str(f) for f in FINDINGS_DIR.glob("*.md")) if FINDINGS_DIR.exists() else []
+    lines = [
+        "You are executing the DEDICATED OFFLINE SYNTHESIS & FORMATTING PASS.",
+        "",
+        f"Topic: {topic}",
+        f"Goal: {goal}",
+        "",
+        "Strict rules:",
+        "- **OFFLINE ONLY:** Do NOT run `curl`, `research_fetch.py`, `scrapy`, or any network request.",
+        f"- All gathered research is on disk: {sources_n} indexed URLs in `{SOURCES_FILE}`, {findings_n} findings files ({finding_files}), and {pages_n} cached pages in `{PAGES_DIR}`.",
+    ]
+    if has_prior:
+        lines.append(f"- Prior job context is at `{PRIOR_FILE}`.")
+    lines.extend(
+        [
+            "- Read `{0}` and `{1}/*.md` completely first (and spot-check `{2}/*.md` with `rg`/`head`/`sed` only to verify exact quotes, URLs, star counts, or code patterns).".format(
+                SOURCES_FILE, FINDINGS_DIR, PAGES_DIR
+            ),
+            "- Cite ONLY real URLs that actually appear in `sources.jsonl` (or `prior_context.md`). Never invent or guess URLs or numbers.",
+            f"- Write the complete, polished, well-formatted Markdown report directly to `{REPORT_FILE}` matching every requirement of the Goal:",
+            "  1. Clear Title",
+            "  2. Executive Summary",
+            "  3. Well-organized thematic sections (tables/lists where helpful) with inline `[n]` citations",
+            "  4. Gaps, Limitations, and Unverified Claims section (honestly flagging any 403/404/429 or missing info)",
+            "  5. `## Sources` section with numbered Markdown links `[n]` matching the inline citations",
+            "- Finish cleanly with a short confirmation once `/tmp/final_report.md` is written.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _format_ndjson_event(obj: dict, turn_counter: list) -> str:
+    ev = obj.get("event")
+    if not isinstance(ev, dict):
+        return ""
+    etype = str(ev.get("type") or "")
+    tool = str(ev.get("toolName") or ev.get("tool") or "")
+    desc = str(ev.get("description") or ev.get("command") or ev.get("path") or ev.get("summary") or "")
+    if etype in ("tool_running", "tool_start", "tool_call"):
+        turn_counter[0] += 1
+    elif etype in ("assistant_text", "text_delta", "token", "reasoning_delta", "thinking_delta"):
+        return ""
+    desc = re.sub(r"\s+", " ", desc).strip()[:160]
+    parts = [p for p in (etype, tool, desc) if p]
+    return " ".join(parts)
+
+
+def _run_cmd_phase(
+    phase_label: str,
+    model: str,
+    prompt: str,
+    max_turns: int,
+    deadline_mono: float,
+    base_child_env: dict,
+    cancelled_event: threading.Event,
+    t0: float,
+    update_mem_peak,
+    mem_peak_ref: list,
+    active_proc_ref: list,
+) -> dict:
+    cmd_home = Path(f"/tmp/cmd-home-{phase_label}-{int(time.time() * 1000)}")
+    cmd_home.mkdir(parents=True, exist_ok=True)
+    child_env = dict(base_child_env)
+    child_env["HOME"] = str(cmd_home)
+
+    cmd = [
+        "cmd",
+        "-p",
+        prompt,
+        "--no-session",
+        "--output-format",
+        "json",
+        "--trust",
+        "--yolo",
+        "--skip-onboarding",
+        "--no-auto-update",
+        "--max-turns",
+        str(max_turns),
+        "-m",
+        model,
+    ]
+    print(f"[worker] launching {phase_label} model={model} max_turns={max_turns}", flush=True)
+    attempt_t0 = time.monotonic()
+    err_tail = collections.deque(maxlen=120)
+    raw_out_tail = collections.deque(maxlen=60)
+    result_frame = {}
+    turn_counter = [0]
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(WORKSPACE_DIR),
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        bufsize=1,
+    )
+    active_proc_ref[0] = proc
+
+    def _out_reader():
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                s = line.rstrip("\r\n")
+                if not s:
+                    continue
+                if s.startswith("{"):
+                    try:
+                        obj = json.loads(s)
+                        otype = obj.get("type")
+                        if otype == "event":
+                            msg = _format_ndjson_event(obj, turn_counter)
+                            if msg:
+                                print(f"[{phase_label} t{turn_counter[0]:02d}] {msg}", flush=True)
+                            continue
+                        if otype == "result":
+                            result_frame.update(obj)
+                            print(
+                                f"[{phase_label}:result] subtype={obj.get('subtype')} "
+                                f"stopReason={obj.get('stopReason')} durationMs={obj.get('durationMs')} "
+                                f"error={str(obj.get('error') or '')[:200]}",
+                                flush=True,
+                            )
+                            continue
+                    except Exception:
+                        pass
+                raw_out_tail.append(s[:300])
+                print(f"[{phase_label}:out] {s[:300]}", flush=True)
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    def _err_reader():
+        try:
+            for line in iter(proc.stderr.readline, ""):
+                s = line.rstrip("\r\n")
+                if not s:
+                    continue
+                err_tail.append(s[:300])
+                print(f"[{phase_label}:err] {s[:300]}", flush=True)
+        finally:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_out_reader, daemon=True)
+    t_err = threading.Thread(target=_err_reader, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    stop_hb = threading.Event()
+
+    def _heartbeat():
+        while not stop_hb.wait(HEARTBEAT_INTERVAL_S):
+            cur, _, limit = update_mem_peak()
+            elapsed = round(time.monotonic() - t0, 1)
+            disk_mb = _read_disk_free_mb()
+            print(
+                f"[heartbeat] elapsed={elapsed}s phase={phase_label} model={model} "
+                f"mem_current={cur}MB mem_peak={round(mem_peak_ref[0], 1)}MB mem_limit={limit}MB "
+                f"disk_free={disk_mb}MB",
+                flush=True,
+            )
+
+    t_hb = threading.Thread(target=_heartbeat, daemon=True)
+    t_hb.start()
+
+    timed_out = False
+    cancelled = False
+    while proc.poll() is None:
+        if cancelled_event.is_set():
+            cancelled = True
+            print(f"[worker] cancel signal received during {phase_label}; terminating cmd", flush=True)
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            break
+        remaining = deadline_mono - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            print(f"[worker] deadline reached during {phase_label}; terminating cmd", flush=True)
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            break
+        time.sleep(min(1.0, remaining))
+
+    stop_hb.set()
+    t_hb.join(timeout=2)
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    active_proc_ref[0] = None
+    update_mem_peak()
+    shutil.rmtree(cmd_home, ignore_errors=True)
+
+    rc = proc.returncode if proc.returncode is not None else -1
+    seconds = round(time.monotonic() - attempt_t0, 2)
+    print(f"[worker] finished {phase_label} model={model} exit_code={rc} seconds={seconds} turns={turn_counter[0]}", flush=True)
+    return {
+        "phase": phase_label,
+        "model": model,
+        "exit_code": rc,
+        "seconds": seconds,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "subtype": result_frame.get("subtype"),
+        "stop_reason": result_frame.get("stopReason"),
+        "error": result_frame.get("error"),
+        "stderr_tail": list(err_tail),
+        "stdout_tail": list(raw_out_tail),
+    }
 
 
 def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Scrapy Cloud Command Code research worker")
+    parser = argparse.ArgumentParser(description="Multi-round Scrapy Cloud Command Code deep research worker")
     parser.add_argument("--topic", required=True, help="Research topic")
     parser.add_argument("--goal", required=True, help="Research goal / deliverable")
-    parser.add_argument("--callback-bot", default="", help="Optional callback bot identifier")
-    parser.add_argument("--max-turns", type=int, default=40, help="Max cmd turns per attempt")
+    parser.add_argument("--depth", choices=tuple(DEPTH_PROFILES.keys()), default="standard", help="Research depth preset")
+    parser.add_argument("--rounds", type=int, default=0, help="Override number of extraction rounds")
+    parser.add_argument("--turns-per-round", type=int, default=0, help="Override turns per extraction round")
+    parser.add_argument("--synth-turns", type=int, default=0, help="Override turns for offline synthesis pass")
+    parser.add_argument("--max-turns", type=int, default=0, help="Backward-compatible turn override")
+    parser.add_argument("--timeout-min", type=float, default=0.0, help="Override total job wall-clock timeout (minutes)")
+    parser.add_argument("--callback-bot", default="", help="Optional callback bot name for MCP hand_off_task")
     parser.add_argument("--models", default="", help="Comma-separated model override")
-    parser.add_argument("--timeout-min", type=float, default=45.0, help="Wall-clock timeout per model (minutes)")
+    parser.add_argument("--seed-job", default="", help="Prior Scrapy Cloud job ID (e.g. 890284/2/3) to build upon")
+    parser.add_argument("--refetch-seed", action="store_true", help="Allow re-fetching URLs from --seed-job")
+    parser.add_argument("--no-handoff", action="store_true", help="Skip MCP hand_off_task call")
     parser.add_argument("--dry-run", action="store_true", help="Skip cmd and test settings/collection plumbing")
     return parser.parse_args(argv)
 
@@ -226,16 +785,51 @@ def main(argv=None):
     t0 = time.monotonic()
 
     args = _parse_args(argv)
+    profile = DEPTH_PROFILES[args.depth]
+    rounds_planned = args.rounds if args.rounds > 0 else profile["rounds"]
+    synth_turns = args.synth_turns if args.synth_turns > 0 else profile["synth_turns"]
+    if args.turns_per_round > 0:
+        turns_per_round = args.turns_per_round
+    elif args.max_turns > 0:
+        turns_per_round = max(12, args.max_turns - synth_turns) if rounds_planned == 1 else args.max_turns
+    else:
+        turns_per_round = profile["turns_per_round"]
+    timeout_min = args.timeout_min if args.timeout_min > 0 else profile["timeout_min"]
+    timeout_s = max(60.0, float(timeout_min) * 60.0)
+    synth_reserve_s = min(900.0, max(300.0, timeout_s * 0.15))
+    if timeout_s <= synth_reserve_s:
+        synth_reserve_s = timeout_s * 0.25
+
     job_key = os.environ.get("SHUB_JOBKEY", "")
     safe_key = job_key.replace("/", "_") if job_key else "local_run"
-    project_id = job_key.split("/")[0] if "/" in job_key else os.environ.get("SHUB_PROJECT_ID", "")
+    project_id = job_key.split("/")[0] if "/" in job_key else os.environ.get("SHUB_PROJECT_ID", "890284")
 
     print(
-        f"[worker] start topic={args.topic!r} goal={args.goal!r} callback_bot={args.callback_bot!r} "
-        f"max_turns={args.max_turns} timeout_min={args.timeout_min} dry_run={args.dry_run} "
+        f"[worker] start topic={args.topic!r} depth={args.depth} rounds={rounds_planned} "
+        f"turns_per_round={turns_per_round} synth_turns={synth_turns} timeout_min={timeout_min} "
+        f"callback_bot={args.callback_bot!r} seed_job={args.seed_job!r} dry_run={args.dry_run} "
         f"job_key={job_key or 'local'} safe_key={safe_key}",
         flush=True,
     )
+
+    cancelled_event = threading.Event()
+    active_proc_ref = [None]
+
+    def _on_signal(signum, _frame):
+        print(f"[worker] received signal {signum}; initiating graceful shutdown", flush=True)
+        cancelled_event.set()
+        proc = active_proc_ref[0]
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        pass
 
     status = "error"
     exit_code = 1
@@ -244,22 +838,63 @@ def main(argv=None):
     error_text = None
     report_text = ""
     report_truncated = False
+    rounds_completed = 0
+    stop_reason_note = ""
     mcp_configured = False
-    mem_peak_seen = 0.0
+    handoff_sent = False
+    handoff_info = ""
+    mausbot_url = ""
+    mausbot_token = ""
+    mem_peak_ref = [0.0]
 
     def update_mem_peak():
-        nonlocal mem_peak_seen
         cur, peak, limit = _read_mem_mb()
         for val in (cur, peak):
-            if val is not None and val > mem_peak_seen:
-                mem_peak_seen = val
+            if val is not None and val > mem_peak_ref[0]:
+                mem_peak_ref[0] = val
         return cur, peak, limit
+
+    def build_record(cur_status: str, cur_report: str = "", cur_truncated: bool = False, cur_err=None):
+        sources = _load_sources_list()
+        verified_n, unfetched_urls = _audit_citations(cur_report, sources) if cur_report else (0, [])
+        return {
+            "_key": safe_key,
+            "status": cur_status,
+            "exit_code": exit_code,
+            "topic": args.topic,
+            "goal": args.goal,
+            "depth": args.depth,
+            "rounds_planned": rounds_planned,
+            "rounds_completed": rounds_completed,
+            "callback_bot": args.callback_bot,
+            "job_key": job_key,
+            "seed_job": args.seed_job,
+            "model_used": model_used,
+            "models_tried": models_tried,
+            "started_at": started_at,
+            "finished_at": _utc_now(),
+            "duration_s": round(time.monotonic() - t0, 2),
+            "mem_peak_mb": round(mem_peak_ref[0], 1),
+            "disk_free_mb": _read_disk_free_mb(),
+            "mcp_configured": mcp_configured,
+            "handoff_sent": handoff_sent,
+            "handoff_info": handoff_info,
+            "sources_count": len(sources),
+            "verified_urls_count": verified_n,
+            "unfetched_urls_in_report": unfetched_urls,
+            "sources": _compact_sources_for_record(sources),
+            "report": cur_report,
+            "report_truncated": cur_truncated,
+            "error": cur_err,
+        }
 
     try:
         settings = _load_settings()
         cc_key = settings.get("COMMAND_CODE_API_KEY") or os.environ.get("COMMAND_CODE_API_KEY") or ""
         mausbot_url = (settings.get("MAUSBOT_MCP_URL") or os.environ.get("MAUSBOT_MCP_URL") or "").strip()
         mausbot_token = (settings.get("MAUSBOT_MCP_TOKEN") or os.environ.get("MAUSBOT_MCP_TOKEN") or "").strip()
+        github_token = (settings.get("GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        mcp_configured = bool(mausbot_url)
 
         models = _parse_models(args.models)
         if not models:
@@ -272,33 +907,29 @@ def main(argv=None):
             models = list(DEFAULT_MODELS)
 
         print(f"[worker] COMMAND_CODE_API_KEY present={bool(cc_key)} len={len(cc_key)}", flush=True)
+        print(f"[worker] GITHUB_TOKEN present={bool(github_token)} len={len(github_token)}", flush=True)
         print(f"[worker] MAUSBOT_MCP_URL set={bool(mausbot_url)}", flush=True)
         print(f"[worker] MAUSBOT_MCP_TOKEN set={bool(mausbot_token)}", flush=True)
         print(f"[worker] models={models}", flush=True)
 
-        # Prepare workspace under /tmp
+        # Clean workspace for fresh run
+        for p in (REPORT_FILE, DONE_FILE):
+            if p.exists():
+                p.unlink()
         PAGES_DIR.mkdir(parents=True, exist_ok=True)
-        CMD_HOME_DIR.mkdir(parents=True, exist_ok=True)
-        if REPORT_FILE.exists():
-            REPORT_FILE.unlink()
-        if not NOTES_FILE.exists():
-            NOTES_FILE.write_text("", encoding="utf-8")
+        FINDINGS_DIR.mkdir(parents=True, exist_ok=True)
+        for stale in (INDEX_FILE, SOURCES_FILE, FRONTIER_FILE, PRIOR_FILE):
+            if stale.exists():
+                stale.unlink()
+        for f in list(PAGES_DIR.glob("*")) + list(FINDINGS_DIR.glob("*")):
+            try:
+                if f.is_file():
+                    f.unlink()
+            except OSError:
+                pass
 
-        # Configure optional MCP server
-        if mausbot_url:
-            server_cfg = {"type": "http", "url": mausbot_url}
-            if mausbot_token:
-                server_cfg["headers"] = {"Authorization": "Bearer ${MAUSBOT_MCP_TOKEN}"}
-            MCP_FILE.write_text(
-                json.dumps({"mcpServers": {"mausbot": server_cfg}}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            mcp_configured = True
-            print(f"[worker] wrote MCP config to {MCP_FILE}", flush=True)
-        else:
-            if MCP_FILE.exists():
-                MCP_FILE.unlink()
-            print("[worker] MAUSBOT_MCP_URL not set; skipping MCP setup", flush=True)
+        if args.seed_job:
+            _seed_from_prior_job(args.seed_job, args.refetch_seed)
 
         update_mem_peak()
 
@@ -306,7 +937,6 @@ def main(argv=None):
             status = "dry_run"
             exit_code = 0
             report_text = "# dry run\n"
-            report_truncated = False
             print("[worker] dry-run enabled; skipping cmd execution", flush=True)
         elif not cc_key:
             status = "error"
@@ -314,13 +944,13 @@ def main(argv=None):
             error_text = "COMMAND_CODE_API_KEY is not configured in Scrapy Cloud Project Settings or environment."
             print(f"[worker] {error_text}", flush=True)
         else:
-            child_env = dict(os.environ)
-            child_env.pop("SHUB_JOBAUTH", None)
-            child_env.pop("SHUB_SETTINGS", None)
-            child_env.update(
+            # Build sanitized child env (strip Zyte & MausBot secrets!)
+            base_child_env = dict(os.environ)
+            for strip_key in ("SHUB_JOBAUTH", "SHUB_SETTINGS", "MAUSBOT_MCP_URL", "MAUSBOT_MCP_TOKEN"):
+                base_child_env.pop(strip_key, None)
+            base_child_env.update(
                 {
                     "COMMAND_CODE_API_KEY": cc_key,
-                    "HOME": str(CMD_HOME_DIR),
                     "TMPDIR": "/tmp",
                     "NO_COLOR": "1",
                     "FORCE_COLOR": "0",
@@ -330,148 +960,201 @@ def main(argv=None):
                     "SCRAPY_SETTINGS_MODULE": "researcher.settings",
                 }
             )
-            if mausbot_token:
-                child_env["MAUSBOT_MCP_TOKEN"] = mausbot_token
+            if github_token:
+                base_child_env["GITHUB_TOKEN"] = github_token
 
-            prompt = _build_prompt(
-                topic=args.topic,
-                goal=args.goal,
-                job_key=job_key,
-                safe_key=safe_key,
-                project_id=project_id,
-                callback_bot=args.callback_bot,
-                max_turns=args.max_turns,
-                mcp_configured=mcp_configured,
-            )
-            print("[worker] prompt:\n" + prompt + "\n[worker] --- end prompt ---", flush=True)
+            overall_deadline = t0 + timeout_s
+            extract_deadline = overall_deadline - synth_reserve_s
+            active_model_idx = 0
+            round_cut_short = False
+            all_rounds_failed = False
 
-            timeout_s = max(10.0, float(args.timeout_min) * 60.0)
-            last_tails = []
+            # === Stage A: Iterative Extraction Rounds ===
+            for r in range(1, rounds_planned + 1):
+                if cancelled_event.is_set():
+                    stop_reason_note = "cancelled"
+                    break
+                if DONE_FILE.exists():
+                    print(f"[worker] DONE marker present before round {r}; moving to synthesis", flush=True)
+                    break
+                remaining_for_extract = extract_deadline - time.monotonic()
+                if r > 1 and remaining_for_extract <= 60.0:
+                    print(f"[worker] extraction time budget exhausted before round {r}; moving to synthesis", flush=True)
+                    round_cut_short = True
+                    stop_reason_note = "time_budget_cutoff"
+                    break
 
-            for model in models:
-                if REPORT_FILE.exists():
-                    REPORT_FILE.unlink()
-
-                cmd = [
-                    "cmd",
-                    "-p",
-                    prompt,
-                    "--trust",
-                    "--yolo",
-                    "--skip-onboarding",
-                    "--verbose",
-                    "--no-auto-update",
-                    "--max-turns",
-                    str(args.max_turns),
-                    "-m",
-                    model,
-                ]
-                print(f"[worker] launching cmd model={model} max_turns={args.max_turns}", flush=True)
-                attempt_t0 = time.monotonic()
-                out_tail = collections.deque(maxlen=200)
-                err_tail = collections.deque(maxlen=200)
-
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(WORKSPACE_DIR),
-                    env=child_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    errors="replace",
-                    bufsize=1,
+                round_deadline = max(time.monotonic() + 60.0, extract_deadline)
+                prompt = _build_round_prompt(
+                    topic=args.topic,
+                    goal=args.goal,
+                    round_num=r,
+                    total_rounds=rounds_planned,
+                    turns_budget=turns_per_round,
+                    target_sources=profile["target_sources"],
+                    has_github_token=bool(github_token),
                 )
 
-                t_out = threading.Thread(target=_stream_reader, args=(proc.stdout, "cmd:out", out_tail), daemon=True)
-                t_err = threading.Thread(target=_stream_reader, args=(proc.stderr, "cmd:err", err_tail), daemon=True)
-                t_out.start()
-                t_err.start()
+                pages_before, findings_before, sources_before = _workspace_artifact_counts()
+                round_ok = False
+                last_res = None
 
-                stop_hb = threading.Event()
+                while active_model_idx < len(models):
+                    m = models[active_model_idx]
+                    res = _run_cmd_phase(
+                        phase_label=f"r{r}/{rounds_planned}",
+                        model=m,
+                        prompt=prompt,
+                        max_turns=turns_per_round,
+                        deadline_mono=round_deadline,
+                        base_child_env=base_child_env,
+                        cancelled_event=cancelled_event,
+                        t0=t0,
+                        update_mem_peak=update_mem_peak,
+                        mem_peak_ref=mem_peak_ref,
+                        active_proc_ref=active_proc_ref,
+                    )
+                    last_res = res
+                    models_tried.append(
+                        {
+                            "phase": res["phase"],
+                            "model": m,
+                            "exit_code": res["exit_code"],
+                            "seconds": res["seconds"],
+                            "subtype": res["subtype"],
+                        }
+                    )
+                    model_used = m
+                    exit_code = res["exit_code"]
 
-                def _heartbeat(active_model=model):
-                    while not stop_hb.wait(HEARTBEAT_INTERVAL_S):
-                        cur, _, limit = update_mem_peak()
-                        elapsed = round(time.monotonic() - t0, 1)
-                        print(
-                            f"[heartbeat] elapsed={elapsed}s model={active_model} "
-                            f"mem_current={cur}MB mem_peak={round(mem_peak_seen, 1)}MB mem_limit={limit}MB",
-                            flush=True,
-                        )
-
-                t_hb = threading.Thread(target=_heartbeat, daemon=True)
-                t_hb.start()
-
-                timed_out = False
-                deadline = attempt_t0 + timeout_s
-                while proc.poll() is None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        print(f"[worker] timeout reached ({args.timeout_min}m) for model={model}; terminating", flush=True)
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=10)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=5)
+                    if res["cancelled"]:
+                        stop_reason_note = "cancelled"
                         break
-                    time.sleep(min(1.0, remaining))
+                    if res["timed_out"]:
+                        round_cut_short = True
+                        stop_reason_note = "time_budget_cutoff"
+                        break
 
-                stop_hb.set()
-                t_hb.join(timeout=2)
-                t_out.join(timeout=5)
-                t_err.join(timeout=5)
-                update_mem_peak()
+                    pages_after, findings_after, sources_after = _workspace_artifact_counts()
+                    made_progress = (
+                        pages_after > pages_before
+                        or findings_after > findings_before
+                        or sources_after > sources_before
+                        or DONE_FILE.exists()
+                    )
 
-                rc = proc.returncode if proc.returncode is not None else -1
-                attempt_s = round(time.monotonic() - attempt_t0, 2)
-                models_tried.append({"model": model, "exit_code": rc, "seconds": attempt_s})
-                print(f"[worker] attempt finished model={model} exit_code={rc} seconds={attempt_s}", flush=True)
+                    if res["exit_code"] == 0:
+                        round_ok = True
+                        break
+                    if res["exit_code"] == 8 and made_progress:
+                        print(f"[worker] round {r} hit max-turns (8) with new disk artifacts; keeping progress", flush=True)
+                        round_ok = True
+                        round_cut_short = True
+                        if not stop_reason_note:
+                            stop_reason_note = "round_max_turns"
+                        break
 
-                report_text, report_truncated = _read_report()
-                model_used = model
-                exit_code = rc
+                    print(
+                        f"[worker] round {r} failed on model={m} (rc={res['exit_code']}, progress={made_progress}); trying fallback",
+                        flush=True,
+                    )
+                    active_model_idx += 1
 
-                combined_tail = (
-                    [f"--- {model} stderr (last {len(err_tail)}) ---"]
-                    + list(err_tail)[-100:]
-                    + [f"--- {model} stdout (last {len(out_tail)}) ---"]
-                    + list(out_tail)[-50:]
-                )
-                last_tails = combined_tail
-
-                if timed_out:
-                    status = "timeout"
-                    error_text = f"cmd timed out after {args.timeout_min} min on model {model}\n" + "\n".join(combined_tail)
+                if cancelled_event.is_set():
+                    break
+                if round_ok:
+                    rounds_completed = r
+                    try:
+                        _persist_record(build_record("in_progress", "", False, None), label=f"checkpoint-r{r}")
+                    except Exception as ck_exc:
+                        print(f"[worker] warning: checkpoint persist failed: {ck_exc}", flush=True)
+                elif last_res and last_res["timed_out"]:
+                    break
+                elif active_model_idx >= len(models):
+                    all_rounds_failed = True
+                    error_text = f"All models failed during round {r}: {models_tried}"
                     break
 
-                if rc == 0 and report_text.strip():
-                    status = "success"
-                    error_text = None
-                    break
+            # === Stage B: Dedicated Offline Synthesis & Formatting ===
+            pages_n, findings_n, sources_n = _workspace_artifact_counts()
+            has_evidence = (findings_n > 0 or sources_n > 0 or PRIOR_FILE.exists())
 
-                if rc == 8:
-                    status = "max_turns"
-                    error_text = f"cmd hit max-turns ({args.max_turns}) on model {model}\n" + "\n".join(combined_tail)
-                    break
+            if cancelled_event.is_set():
+                status = "cancelled"
+                if has_evidence:
+                    report_text = _assemble_fallback_report(args.topic, args.goal, _load_sources_list(), "job received SIGTERM")
+                error_text = "Job cancelled via SIGTERM/SIGINT."
+            elif has_evidence:
+                synth_deadline = max(time.monotonic() + 120.0, overall_deadline)
+                synth_prompt = _build_synthesis_prompt(args.topic, args.goal, PRIOR_FILE.exists())
+                # Start synthesis on current active model (or index 0 if exhausted), then fall back through all models
+                synth_order = []
+                if active_model_idx < len(models):
+                    synth_order.append(models[active_model_idx])
+                for m in models:
+                    if m not in synth_order:
+                        synth_order.append(m)
 
-                print(
-                    f"[worker] model={model} did not produce a successful report "
-                    f"(rc={rc}, report_bytes={len(report_text.encode('utf-8'))}); checking fallback",
-                    flush=True,
-                )
-                status = "failed"
-                error_text = (
-                    f"cmd exited with code {rc} (report_bytes={len(report_text.encode('utf-8'))}) on model {model}\n"
-                    + "\n".join(combined_tail)
-                )
+                synth_succeeded = False
+                for sm in synth_order:
+                    if cancelled_event.is_set():
+                        break
+                    if REPORT_FILE.exists():
+                        REPORT_FILE.unlink()
+                    res = _run_cmd_phase(
+                        phase_label="synthesis",
+                        model=sm,
+                        prompt=synth_prompt,
+                        max_turns=synth_turns,
+                        deadline_mono=synth_deadline,
+                        base_child_env=base_child_env,
+                        cancelled_event=cancelled_event,
+                        t0=t0,
+                        update_mem_peak=update_mem_peak,
+                        mem_peak_ref=mem_peak_ref,
+                        active_proc_ref=active_proc_ref,
+                    )
+                    models_tried.append(
+                        {
+                            "phase": "synthesis",
+                            "model": sm,
+                            "exit_code": res["exit_code"],
+                            "seconds": res["seconds"],
+                            "subtype": res["subtype"],
+                        }
+                    )
+                    model_used = sm
+                    exit_code = res["exit_code"]
+                    report_text, report_truncated = _read_report()
+                    if res["exit_code"] == 0 and report_text.strip():
+                        synth_succeeded = True
+                        break
+                    if report_text.strip():
+                        synth_succeeded = True
+                        round_cut_short = True
+                        if not stop_reason_note:
+                            stop_reason_note = f"synthesis_rc_{res['exit_code']}"
+                        break
+                    error_text = f"synthesis failed on {sm}: rc={res['exit_code']} err={res['error']}"
 
-            if status == "failed" and len(models_tried) > 1:
-                error_text = (
-                    f"All {len(models_tried)} models failed: {[m['model'] for m in models_tried]}\n"
-                    + "\n".join(last_tails)
-                )
+                if synth_succeeded:
+                    status = "partial" if (round_cut_short or all_rounds_failed or not DONE_FILE.exists() and rounds_completed < rounds_planned) else "success"
+                    if status == "success":
+                        error_text = None
+                    else:
+                        error_text = f"Completed with partial coverage ({stop_reason_note or 'incomplete rounds'})."
+                elif cancelled_event.is_set():
+                    status = "cancelled"
+                    report_text = _assemble_fallback_report(args.topic, args.goal, _load_sources_list(), "cancelled during synthesis")
+                    error_text = "Job cancelled during synthesis."
+                else:
+                    status = "partial"
+                    report_text = _assemble_fallback_report(args.topic, args.goal, _load_sources_list(), error_text or "synthesis produced no file")
+                    error_text = f"Automated synthesis failed; raw findings assembled. ({error_text})"
+            else:
+                status = "timeout" if stop_reason_note == "time_budget_cutoff" else ("max_turns" if exit_code == 8 else "failed")
+                if not error_text:
+                    error_text = f"No evidence collected across {rounds_planned} rounds (models_tried={models_tried})."
 
     except Exception as exc:
         status = "error"
@@ -480,40 +1163,44 @@ def main(argv=None):
         print(f"[worker] {error_text}", flush=True)
     finally:
         update_mem_peak()
-        finished_at = _utc_now()
-        duration_s = round(time.monotonic() - t0, 2)
         if not report_text and status not in ("dry_run",):
             report_text, report_truncated = _read_report()
-        record = {
-            "_key": safe_key,
-            "status": status,
-            "exit_code": exit_code,
-            "topic": args.topic,
-            "goal": args.goal,
-            "callback_bot": args.callback_bot,
-            "job_key": job_key,
-            "model_used": model_used,
-            "models_tried": models_tried,
-            "started_at": started_at,
-            "finished_at": finished_at,
-            "duration_s": duration_s,
-            "mem_peak_mb": round(mem_peak_seen, 1),
-            "mcp_configured": mcp_configured,
-            "report": report_text,
-            "report_truncated": report_truncated,
-            "error": error_text,
-        }
+
+        record = build_record(status, report_text, report_truncated, error_text)
         try:
-            _persist_record(record)
+            _persist_record(record, label="final")
         except Exception as persist_exc:
-            print(f"[worker] CRITICAL: persist failed: {persist_exc}", flush=True)
-            if status in ("success", "dry_run"):
+            print(f"[worker] CRITICAL: final persist failed: {persist_exc}", flush=True)
+            if status in ("success", "partial", "dry_run"):
                 status = "error"
                 exit_code = 1
+                record["status"] = status
+                record["exit_code"] = exit_code
 
-        print(f"RESULT status={status} key={safe_key} collection={COLLECTION_NAME}", flush=True)
+        # Stage C: Direct Python MCP handoff AFTER Collection persistence
+        if mausbot_url and not args.dry_run and not args.no_handoff:
+            handoff_sent, handoff_info = _send_mcp_handoff(mausbot_url, mausbot_token, record, project_id)
+            record["handoff_sent"] = handoff_sent
+            record["handoff_info"] = handoff_info
+            # Update record with handoff status (best-effort)
+            if os.environ.get("SHUB_JOBKEY"):
+                try:
+                    _persist_record(record, label="handoff-status")
+                except Exception as exc:
+                    print(f"[worker] warning: failed updating handoff status: {exc}", flush=True)
+        else:
+            reason = "dry-run" if args.dry_run else ("--no-handoff" if args.no_handoff else "MAUSBOT_MCP_URL unset")
+            print(f"[worker] skipping MCP handoff ({reason})", flush=True)
 
-    sys.exit(0 if status in ("success", "dry_run") else 1)
+        print(
+            f"RESULT status={status} key={safe_key} collection={COLLECTION_NAME} "
+            f"rounds={rounds_completed}/{rounds_planned} sources={record['sources_count']} "
+            f"verified_urls={record['verified_urls_count']} mem_peak_mb={record['mem_peak_mb']} "
+            f"handoff_sent={handoff_sent}",
+            flush=True,
+        )
+
+    sys.exit(0 if status in ("success", "partial", "dry_run") else 1)
 
 
 if __name__ == "__main__":

@@ -115,8 +115,14 @@ jobs:
           assert eps == ["researcher.settings"], eps
           PY
           test -x /usr/local/bin/research_worker.py
+          test -x /usr/local/bin/research_fetch.py
           test -x /usr/local/bin/cmd
-          research_worker.py --topic t --goal g --dry-run | tee /tmp/dry.out
+          research_fetch.py https://example.com --workspace /tmp/ft | tee /tmp/ft1.out
+          grep -q "\[OK 200\]" /tmp/ft1.out
+          research_fetch.py https://example.com/?utm_source=ci#top --workspace /tmp/ft | tee /tmp/ft2.out
+          grep -q "\[CACHED\]" /tmp/ft2.out
+          test -n "$(ls -A /tmp/ft/pages)"
+          research_worker.py --topic t --goal g --depth quick --dry-run | tee /tmp/dry.out
           grep -q "RESULT status=dry_run" /tmp/dry.out
           scrapy crawl fetch -a urls=https://example.com -a outdir=/tmp/p
           test -n "$(ls -A /tmp/p)"

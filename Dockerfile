@@ -28,4 +28,4 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN pip install --no-cache-dir --default-timeout=180 --retries=5 setuptools wheel
 COPY . /app
-RUN pip install --no-cache-dir --no-build-isolation --no-deps . && test -f /usr/local/bin/research_worker.py
+RUN pip install --no-cache-dir --no-build-isolation --no-deps . && test -x /usr/local/bin/research_worker.py && test -x /usr/local/bin/research_fetch.py
