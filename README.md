@@ -9,11 +9,11 @@ Autonomous multi-round, disk-backed deep research worker running Command Code CL
 ## Features
 
 - **Multi-round deep research (`--depth`):** runs fresh `--no-session` `cmd` processes per round so RAM stays flat (~160–250 MB out of 1 GB) even across multi-hour runs, saving extracted evidence to `/tmp/research` (2.5 GB container disk).
-- **Depth presets:** `quick` (1×25 + 8 synth, 30m), `standard` (2×30 + 10 synth, 60m), `deep` (4×35 + 12 synth, 3h), and `exhaustive` (6×40 + 15 synth, 6h), with early exit when `/tmp/research/DONE` is written.
+- **Depth presets:** `quick` (1×25 + 16 synth, 30m), `standard` (2×30 + 20 synth, 60m), `deep` (4×35 + 24 synth, 3h), and `exhaustive` (6×40 + 28 synth, 6h), with early exit when `/tmp/research/DONE` is written.
 - **Canonical URL deduplication (`research_fetch.py`):** stdlib-only batch fetcher with canonical URL normalization (`url_index.json` + `sources.jsonl`), skipping already-fetched URLs (`[CACHED]`) and prior failures (`[SKIP_PREV_ERR]`), per-domain throttling, 300 MB free-disk guard, GitHub repo metadata + README bundling, compact GitHub API search formatting, and Jina Reader + HTML fallback.
 - **Cross-job continuation (`--seed-job`):** loads a prior job's report into `prior_context.md` and seeds `url_index.json` so follow-up runs don't re-scrape URLs already gathered (override with `--refetch-seed`).
-- **Dedicated offline synthesis & fallback:** reserves time for a clean offline-only `cmd` synthesis pass formatting `/tmp/final_report.md` strictly from disk findings, with automatic model fallback and a Python raw-findings assembler so long runs never end empty.
-- **Live NDJSON observability & checkpoints:** runs `cmd --output-format json` to stream compact tool-call progress (`[r1/2 t04] ...`), logs RAM + free disk every 30 s, checkpoints `in_progress` to Collections after every round, and traps `SIGTERM`/`SIGINT` cleanly.
+- **Dedicated offline synthesis & fallback:** pre-builds a compact `/tmp/research/pages_digest.md` before Stage B so a clean offline-only `cmd` synthesis pass can read all sources quickly and format `/tmp/final_report.md`, with automatic model fallback and a Python digest/findings assembler so long runs never end empty.
+- **Live NDJSON observability & checkpoints:** runs `cmd --output-format json` to stream concise tool-call lines (`[r1/2 t04] shell_command: ...`, filtering noisy lifecycle events), logs RAM + free disk every 30 s, checkpoints `in_progress` to Collections after every round, and traps `SIGTERM`/`SIGINT` cleanly.
 - **Citation audit:** records `sources_count`, `verified_urls_count`, `unfetched_urls_in_report`, and a compact `sources` list (up to 200 items) in `research_reports`.
 - **Direct Python MCP handoff:** persists the Collection record *first*, then calls MausBot's `hand_off_task` directly via HTTP JSON-RPC 2.0 (with `User-Agent: ZyteResearchWorker/1.0` to pass Cloudflare) on **every** terminal state (`success`, `partial`, `failed`, `timeout`, `cancelled`, `error`) — eliminating both the Collection 404 race and watchdog wait times.
 - **Optional `GITHUB_TOKEN`:** inject a read-only fine-grained PAT in Project Settings to raise GitHub API limits from 10 to 30 search req/min and 60 to 5,000 core req/hr.
@@ -64,7 +64,7 @@ curl -sS -u "$ZYTE_API_KEY:" https://app.zyte.com/api/run.json \
 
 - `--topic` (required): Research topic.
 - `--goal` (required): Deliverable description and seed URLs/criteria.
-- `--depth` (default `standard`): `quick` (1×25 + 8 synth, 30m), `standard` (2×30 + 10 synth, 60m), `deep` (4×35 + 12 synth, 180m), `exhaustive` (6×40 + 15 synth, 360m).
+- `--depth` (default `standard`): `quick` (1×25 + 16 synth, 30m), `standard` (2×30 + 20 synth, 60m), `deep` (4×35 + 24 synth, 180m), `exhaustive` (6×40 + 28 synth, 360m).
 - `--rounds`, `--turns-per-round`, `--synth-turns`, `--timeout-min`: Fine-grained overrides for any preset.
 - `--max-turns`: Backward-compatible override.
 - `--callback-bot` (optional): Passed as `to_bot` in MCP `hand_off_task`.
@@ -95,7 +95,7 @@ curl -sS -u "$ZYTE_API_KEY:" \
 1. Scrapy Cloud launches `py:research_worker.py` (with `SHUB_JOBAUTH`, `SHUB_SETTINGS`, `MAUSBOT_MCP_URL`, and `MAUSBOT_MCP_TOKEN` stripped from every `cmd` child env).
 2. Optional `--seed-job` loads prior context and seeds `/tmp/research/url_index.json` to avoid redundant scraping.
 3. **Stage A (Extraction rounds):** Each round launches a fresh `cmd --no-session --output-format json` process (`HOME=/tmp/cmd-home-<phase>`, deleted after exit). `cmd` batches URL fetches via `research_fetch.py` (canonical dedup, GitHub REST/raw support, Jina Reader + HTML fallback), saves structured notes in `/tmp/research/findings/round_<r>.md`, updates `/tmp/research/frontier.md`, and optionally writes `/tmp/research/DONE`. Progress checkpoints are written to Collections after every round.
-4. **Stage B (Offline synthesis):** A fresh `cmd --no-session` synthesis pass (no network calls) formats `/tmp/final_report.md` strictly from `sources.jsonl` and `findings/*.md`, with fallback across `CMD_MODELS` and a Python raw-findings assembler if every model fails.
+4. **Stage B (Offline synthesis):** Python pre-builds `/tmp/research/pages_digest.md` from all `ok` sources, then a fresh `cmd --no-session` synthesis pass (no network calls) formats `/tmp/final_report.md` strictly from `pages_digest.md`, `sources.jsonl`, and `findings/*.md`, with fallback across `CMD_MODELS` and a Python digest/findings assembler if every model fails.
 5. **Citation audit:** Compares all URLs in the report against `sources.jsonl` to record `verified_urls_count` and `unfetched_urls_in_report`.
 6. **Stage C (Persist then handoff):** Persists the final record (`success`, `partial`, `timeout`, `max_turns`, `cancelled`, `failed`, or `error`) to `research_reports/<safe_key>` first, then calls MausBot's `hand_off_task` directly from Python with `User-Agent: ZyteResearchWorker/1.0` and exits (`0` for `success`/`partial`/`dry_run`, `1` otherwise).
 

@@ -24,6 +24,7 @@ FINDINGS_DIR = WORKSPACE_DIR / "findings"
 INDEX_FILE = WORKSPACE_DIR / "url_index.json"
 SOURCES_FILE = WORKSPACE_DIR / "sources.jsonl"
 FRONTIER_FILE = WORKSPACE_DIR / "frontier.md"
+DIGEST_FILE = WORKSPACE_DIR / "pages_digest.md"
 PRIOR_FILE = WORKSPACE_DIR / "prior_context.md"
 DONE_FILE = WORKSPACE_DIR / "DONE"
 REPORT_FILE = Path("/tmp/final_report.md")
@@ -32,14 +33,16 @@ COLLECTION_TYPE = "s"
 COLLECTION_NAME = "research_reports"
 DEFAULT_MODELS = ["deepseek/deepseek-v4.1-flash", "meta/muse-ember-1.1"]
 MAX_REPORT_BYTES = 900_000
+MAX_DIGEST_CHARS = 65_000
+MAX_DIGEST_PER_SOURCE = 1_800
 HEARTBEAT_INTERVAL_S = 30
 USER_AGENT = "ZyteResearchWorker/1.0"
 
 DEPTH_PROFILES = {
-    "quick": {"rounds": 1, "turns_per_round": 25, "synth_turns": 8, "timeout_min": 30.0, "target_sources": "3-6"},
-    "standard": {"rounds": 2, "turns_per_round": 30, "synth_turns": 10, "timeout_min": 60.0, "target_sources": "6-12"},
-    "deep": {"rounds": 4, "turns_per_round": 35, "synth_turns": 12, "timeout_min": 180.0, "target_sources": "12-25"},
-    "exhaustive": {"rounds": 6, "turns_per_round": 40, "synth_turns": 15, "timeout_min": 360.0, "target_sources": "25-50+"},
+    "quick": {"rounds": 1, "turns_per_round": 25, "synth_turns": 16, "timeout_min": 30.0, "target_sources": "3-6"},
+    "standard": {"rounds": 2, "turns_per_round": 30, "synth_turns": 20, "timeout_min": 60.0, "target_sources": "6-12"},
+    "deep": {"rounds": 4, "turns_per_round": 35, "synth_turns": 24, "timeout_min": 180.0, "target_sources": "12-25"},
+    "exhaustive": {"rounds": 6, "turns_per_round": 40, "synth_turns": 28, "timeout_min": 360.0, "target_sources": "25-50+"},
 }
 
 TRACKING_PARAMS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref_src", "ref_url", "si"}
@@ -224,6 +227,50 @@ def _audit_citations(report_text: str, sources: list):
     return len(verified), unfetched
 
 
+def _build_pages_digest(sources: list) -> int:
+    """Create a compact single-file digest of fetched pages so synthesis finishes quickly."""
+    sections = [
+        "# Fetched Source Digest",
+        "",
+        "Compact excerpts from every successfully fetched source on disk. "
+        "Spot-check the referenced `File:` path only when you need exact code or quotes beyond the excerpt.",
+        "",
+    ]
+    total_len = sum(len(s) + 1 for s in sections)
+    included = 0
+    for s in sources:
+        if s.get("status") != "ok":
+            continue
+        fpath = Path(s.get("file") or "")
+        if not fpath.is_file():
+            continue
+        try:
+            raw = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        # Strip leading <!-- Source: ... --> comment line
+        raw = re.sub(r"^<!--.*?-->\s*", "", raw, count=1, flags=re.DOTALL)
+        excerpt = re.sub(r"\n{3,}", "\n\n", raw).strip()
+        excerpt = re.sub(r"[ \t]{2,}", " ", excerpt)
+        if len(excerpt) > MAX_DIGEST_PER_SOURCE:
+            excerpt = excerpt[:MAX_DIGEST_PER_SOURCE].rstrip() + " ..."
+        block = (
+            f"## [{s.get('id', '?')}] {s.get('title') or s.get('url')}\n"
+            f"- URL: {s.get('url')}\n"
+            f"- File: {fpath}\n\n"
+            f"{excerpt}\n\n"
+        )
+        if total_len + len(block) > MAX_DIGEST_CHARS:
+            sections.append(f"_Digest capped at {MAX_DIGEST_CHARS} chars; read remaining files directly from `{PAGES_DIR}` if needed._\n")
+            break
+        sections.append(block)
+        total_len += len(block)
+        included += 1
+    DIGEST_FILE.write_text("\n".join(sections), encoding="utf-8")
+    print(f"[worker] built pages_digest.md sources={included} chars={total_len}", flush=True)
+    return included
+
+
 def _assemble_fallback_report(topic: str, goal: str, sources: list, reason: str) -> str:
     parts = [
         f"# {topic}",
@@ -245,6 +292,13 @@ def _assemble_fallback_report(topic: str, goal: str, sources: list, reason: str)
                 parts.append("")
                 parts.append(content)
                 parts.append("")
+    elif DIGEST_FILE.exists():
+        digest_content = DIGEST_FILE.read_text(encoding="utf-8", errors="replace").strip()
+        if digest_content:
+            parts.append("## Extracted Source Digests")
+            parts.append("")
+            parts.append(digest_content[:50_000])
+            parts.append("")
     ok_sources = [s for s in sources if s.get("status") == "ok"]
     if ok_sources:
         parts.append("## Sources")
@@ -537,7 +591,7 @@ def _build_round_prompt(
     return "\n".join(lines)
 
 
-def _build_synthesis_prompt(topic: str, goal: str, has_prior: bool) -> str:
+def _build_synthesis_prompt(topic: str, goal: str, has_prior: bool, has_digest: bool) -> str:
     pages_n, findings_n, sources_n = _workspace_artifact_counts()
     finding_files = sorted(str(f) for f in FINDINGS_DIR.glob("*.md")) if FINDINGS_DIR.exists() else []
     lines = [
@@ -552,13 +606,13 @@ def _build_synthesis_prompt(topic: str, goal: str, has_prior: bool) -> str:
     ]
     if has_prior:
         lines.append(f"- Prior job context is at `{PRIOR_FILE}`.")
+    if has_digest:
+        lines.append(f"- A pre-built compact digest of all fetched sources is ready at `{DIGEST_FILE}` — read it FIRST in a single call instead of scanning individual raw pages!")
     lines.extend(
         [
-            "- Read `{0}` and `{1}/*.md` completely first (and spot-check `{2}/*.md` with `rg`/`head`/`sed` only to verify exact quotes, URLs, star counts, or code patterns).".format(
-                SOURCES_FILE, FINDINGS_DIR, PAGES_DIR
-            ),
+            f"- **Fast start (turns 1–2):** Read `{DIGEST_FILE}` (if present), `{FINDINGS_DIR}/*.md` (if non-empty), and `{SOURCES_FILE}`. Spot-check `{PAGES_DIR}/*.md` with `rg`/`head`/`sed` ONLY to verify specific quotes, star counts, or code patterns.",
             "- Cite ONLY real URLs that actually appear in `sources.jsonl` (or `prior_context.md`). Never invent or guess URLs or numbers.",
-            f"- Write the complete, polished, well-formatted Markdown report directly to `{REPORT_FILE}` matching every requirement of the Goal:",
+            f"- Write the complete, polished, well-formatted Markdown report directly to `{REPORT_FILE}` WELL BEFORE your turn budget runs out, matching every requirement of the Goal:",
             "  1. Clear Title",
             "  2. Executive Summary",
             "  3. Well-organized thematic sections (tables/lists where helpful) with inline `[n]` citations",
@@ -570,18 +624,63 @@ def _build_synthesis_prompt(topic: str, goal: str, has_prior: bool) -> str:
     return "\n".join(lines)
 
 
+_QUIET_EVENTS = {
+    "run_start",
+    "run_end",
+    "turn_start",
+    "turn_end",
+    "message_start",
+    "message_end",
+    "message_update",
+    "model_request_start",
+    "model_request_end",
+    "model_trace",
+    "thinking_start",
+    "thinking_end",
+    "tool_queued",
+    "tool_update",
+    "tool_completed",
+    "assistant_text",
+    "text_delta",
+    "token",
+    "reasoning_delta",
+    "thinking_delta",
+}
+
+
+def _extract_tool_preview(ev: dict) -> str:
+    for key in ("description", "command", "path", "file_path", "label", "summary"):
+        val = ev.get(key)
+        if val:
+            return re.sub(r"\s+", " ", str(val)).strip()[:160]
+    for container_key in ("input", "args", "params"):
+        val = ev.get(container_key)
+        if isinstance(val, dict):
+            for k in ("command", "cmd", "path", "file_path", "pattern", "query", "url"):
+                if val.get(k):
+                    return re.sub(r"\s+", " ", str(val[k])).strip()[:160]
+            return re.sub(r"\s+", " ", json.dumps(val)).strip()[:140]
+        if isinstance(val, str) and val.strip():
+            return re.sub(r"\s+", " ", val).strip()[:160]
+    return ""
+
+
 def _format_ndjson_event(obj: dict, turn_counter: list) -> str:
     ev = obj.get("event")
     if not isinstance(ev, dict):
         return ""
     etype = str(ev.get("type") or "")
-    tool = str(ev.get("toolName") or ev.get("tool") or "")
-    desc = str(ev.get("description") or ev.get("command") or ev.get("path") or ev.get("summary") or "")
-    if etype in ("tool_running", "tool_start", "tool_call"):
+    if etype == "turn_start":
         turn_counter[0] += 1
-    elif etype in ("assistant_text", "text_delta", "token", "reasoning_delta", "thinking_delta"):
         return ""
-    desc = re.sub(r"\s+", " ", desc).strip()[:160]
+    if etype in _QUIET_EVENTS:
+        return ""
+    tool = str(ev.get("toolName") or ev.get("tool") or "")
+    desc = _extract_tool_preview(ev)
+    if etype in ("tool_running", "tool_start", "tool_call"):
+        if tool and desc:
+            return f"{tool}: {desc}"
+        return tool or desc or etype
     parts = [p for p in (etype, tool, desc) if p]
     return " ".join(parts)
 
@@ -918,7 +1017,7 @@ def main(argv=None):
                 p.unlink()
         PAGES_DIR.mkdir(parents=True, exist_ok=True)
         FINDINGS_DIR.mkdir(parents=True, exist_ok=True)
-        for stale in (INDEX_FILE, SOURCES_FILE, FRONTIER_FILE, PRIOR_FILE):
+        for stale in (INDEX_FILE, SOURCES_FILE, FRONTIER_FILE, DIGEST_FILE, PRIOR_FILE):
             if stale.exists():
                 stale.unlink()
         for f in list(PAGES_DIR.glob("*")) + list(FINDINGS_DIR.glob("*")):
@@ -1079,6 +1178,9 @@ def main(argv=None):
             pages_n, findings_n, sources_n = _workspace_artifact_counts()
             has_evidence = (findings_n > 0 or sources_n > 0 or PRIOR_FILE.exists())
 
+            if has_evidence:
+                _build_pages_digest(_load_sources_list())
+
             if cancelled_event.is_set():
                 status = "cancelled"
                 if has_evidence:
@@ -1086,7 +1188,7 @@ def main(argv=None):
                 error_text = "Job cancelled via SIGTERM/SIGINT."
             elif has_evidence:
                 synth_deadline = max(time.monotonic() + 120.0, overall_deadline)
-                synth_prompt = _build_synthesis_prompt(args.topic, args.goal, PRIOR_FILE.exists())
+                synth_prompt = _build_synthesis_prompt(args.topic, args.goal, PRIOR_FILE.exists(), DIGEST_FILE.exists())
                 # Start synthesis on current active model (or index 0 if exhausted), then fall back through all models
                 synth_order = []
                 if active_model_idx < len(models):

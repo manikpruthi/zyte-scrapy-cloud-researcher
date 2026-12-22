@@ -89,7 +89,7 @@ with urllib.request.urlopen(req) as r:
 PY
 ```
 
-For `GITHUB_TOKEN`, create a fine-grained GitHub PAT with **no write permissions** (public repository read-only metadata is enough) to increase REST API limits from 10 to 30 search req/min and 60 to 5,000 core req/hr.
+For `GITHUB_TOKEN`, avoid using your primary personal account token for aggressive automated scraping or shared/public disposable accounts (violates GitHub ToS). Leaving `GITHUB_TOKEN` unset is safe because `research_fetch.py` already fetches READMEs via `raw.githubusercontent.com` without hitting the Search API limit; if you ever need authenticated API limits, create a dedicated fine-grained PAT with **Public Repositories (read-only)** only, zero write permissions, and a short expiry.
 
 ## Critical Guardrails (Public Repo)
 
