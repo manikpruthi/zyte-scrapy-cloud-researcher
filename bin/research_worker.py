@@ -214,9 +214,28 @@ def _workspace_artifact_counts():
     return pages, findings, sources
 
 
+def _compact_fetch_errors(sources: list):
+    errors = []
+    for s in sources:
+        if s.get("status") == "ok":
+            continue
+        errors.append(
+            {
+                "url": s.get("url", ""),
+                "http_code": s.get("http_code", 0),
+                "status": s.get("status", ""),
+                "error": (s.get("error") or "")[:200],
+            }
+        )
+    return len(errors), errors[:25]
+
+
 def _audit_citations(report_text: str, sources: list):
     fetched_ok = {_canonicalize_url(s.get("url", "")) for s in sources if s.get("status") == "ok" and s.get("url")}
-    cited_raw = re.findall(r"https?://[^\s\)\]>\"'`]+", report_text or "")
+    # Ignore URLs inside fenced code blocks and inline backticks (e.g. `https://mcp.zyte.com/v1/mcp`)
+    cleaned = re.sub(r"```[\s\S]*?```", "", report_text or "")
+    cleaned = re.sub(r"`[^`\n]+`", "", cleaned)
+    cited_raw = re.findall(r"https?://[^\s\)\]>\"'`]+", cleaned)
     cited = set()
     for u in cited_raw:
         c = _canonicalize_url(u)
@@ -1163,6 +1182,8 @@ def main(argv=None):
     def build_record(cur_status: str, cur_report: str = "", cur_truncated: bool = False, cur_err=None):
         sources = _load_sources_list()
         verified_n, unfetched_urls = _audit_citations(cur_report, sources) if cur_report else (0, [])
+        fetch_errors_n, fetch_errors_list = _compact_fetch_errors(sources)
+        now_utc = _utc_now()
         return {
             "_key": safe_key,
             "status": cur_status,
@@ -1178,7 +1199,8 @@ def main(argv=None):
             "model_used": model_used,
             "models_tried": models_tried,
             "started_at": started_at,
-            "finished_at": _utc_now(),
+            "updated_at": now_utc,
+            "finished_at": now_utc,
             "duration_s": round(time.monotonic() - t0, 2),
             "mem_peak_mb": round(mem_peak_ref[0], 1),
             "disk_free_mb": _read_disk_free_mb(),
@@ -1188,6 +1210,8 @@ def main(argv=None):
             "sources_count": len(sources),
             "verified_urls_count": verified_n,
             "unfetched_urls_in_report": unfetched_urls,
+            "fetch_errors_count": fetch_errors_n,
+            "fetch_errors": fetch_errors_list,
             "sources": _compact_sources_for_record(sources),
             "report": cur_report,
             "report_truncated": cur_truncated,
@@ -1290,6 +1314,12 @@ def main(argv=None):
             active_model_idx = 0
             round_cut_short = False
             all_rounds_failed = False
+
+            # Initial Round-0 checkpoint so early polls find an in_progress record instead of 404
+            try:
+                _persist_record(build_record("in_progress", "", False, None), label="checkpoint-start")
+            except Exception as ck_exc:
+                print(f"[worker] warning: start checkpoint persist failed: {ck_exc}", flush=True)
 
             # === Stage A: Iterative Extraction Rounds ===
             for r in range(1, rounds_planned + 1):
