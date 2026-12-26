@@ -5,5 +5,21 @@ build/
 dist/
 .mcp.json
 .scrapinghub.yml
+
+# macOS / OS junk
+.DS_Store
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.*
+
+# /brag launch-video output
 brag-output/
 brag-output-*/
+
+# Agent instruction files live in global config
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.cursorrules
