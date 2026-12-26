@@ -2,7 +2,7 @@
 
 Autonomous multi-round, disk-backed deep research worker running Command Code CLI (`cmd`) inside a custom Docker image on Zyte Scrapy Cloud, built and deployed automatically via GitHub Actions, persisting verified cited Markdown reports to Scrapy Cloud Collections and handing off directly to MausBot via MCP.
 
-![Scrapy Cloud job 890284/2/3 log showing heartbeats, peak RAM of 227.6 MB, and RESULT status=success](docs/screenshots/job-log.png)
+![Scrapy Cloud job <PROJECT_ID>/2/3 log showing heartbeats, peak RAM of 227.6 MB, and RESULT status=success](docs/screenshots/job-log.png)
 
 > Looking to update `command-code`, packages, worker code, models, or secrets? See [docs/MAINTENANCE.md](docs/MAINTENANCE.md).
 
@@ -26,9 +26,9 @@ Autonomous multi-round, disk-backed deep research worker running Command Code CL
 
 ## Requirements
 
-- Zyte Scrapy Cloud **student or paid** plan (`890284` runs on 1 full Container Unit: 1 GB RAM, 2.5 GB `/tmp` disk, unlimited runtime, 120-day retention, 1 concurrent job slot).
+- Zyte Scrapy Cloud **student or paid** plan (`<PROJECT_ID>` runs on 1 full Container Unit: 1 GB RAM, 2.5 GB `/tmp` disk, unlimited runtime, 120-day retention, 1 concurrent job slot).
 - Command Code API key (`COMMAND_CODE_API_KEY`) stored in Scrapy Cloud Project Settings.
-- GitHub Actions secret `SHUB_APIKEY` (Scrapy Cloud API key) for CI deploys and model updates.
+- GitHub Actions secrets `SHUB_APIKEY` (Scrapy Cloud API key) and `SHUB_PROJECT_ID` (numeric Scrapy Cloud project ID) for CI deploys and model updates.
 - No Zyte MCP, local Docker daemon, or Raspberry Pi required for routine updates.
 
 ## Install and Deploy
@@ -41,17 +41,17 @@ Autonomous multi-round, disk-backed deep research worker running Command Code CL
 
 ### Manual fallback (local Docker)
 
-On native `linux/amd64`, run `shub image build --version <ver>`. On ARM hosts (Apple Silicon or Raspberry Pi 5), pass `--build-arg CMD_BUILD_PLATFORM=linux/arm64` via `docker buildx` (see [docs/MAINTENANCE.md](docs/MAINTENANCE.md)). Never pass `-v` to `shub image deploy` in shared logs.
+On native `linux/amd64`, copy `scrapinghub.yml.example` to `scrapinghub.yml` (git-ignored), fill in your project ID, and run `shub image build --version <ver>`. On ARM hosts (Apple Silicon or Raspberry Pi 5), pass `--build-arg CMD_BUILD_PLATFORM=linux/arm64` via `docker buildx` (see [docs/MAINTENANCE.md](docs/MAINTENANCE.md)). Never pass `-v` to `shub image deploy` in shared logs.
 
 ## Configuration (Project Settings)
 
-Managed via `GET` + `PATCH https://app.zyte.com/api/v2/projects/890284` (`python-scrapinghub`'s `project.settings.set()` returned HTTP `403` for this key). Always `GET` existing settings first so other keys are preserved; see the snippet in [docs/MAINTENANCE.md](docs/MAINTENANCE.md).
+Managed via `GET` + `PATCH https://app.zyte.com/api/v2/projects/<PROJECT_ID>` (`python-scrapinghub`'s `project.settings.set()` returned HTTP `403` for this key). Always `GET` existing settings first so other keys are preserved; see the snippet in [docs/MAINTENANCE.md](docs/MAINTENANCE.md).
 
 - `COMMAND_CODE_API_KEY` (secret): exported to `cmd` subprocesses.
 - `CMD_MODELS` (non-secret): comma-separated fallback chain for extraction rounds (`deepseek/deepseek-v4.1-flash,meta/muse-ember-1.1` when unset). Update via **Update Scrapy Cloud Models**.
 - `CMD_SYNTH_MODELS` (optional non-secret): comma-separated model chain for Stage B1 synthesis and Stage B2 editorial polish (defaults to `CMD_MODELS` when unset). Update via **Update Scrapy Cloud Models** with `target=CMD_SYNTH_MODELS`.
 - `GITHUB_TOKEN` (optional secret): fine-grained read-only PAT used by `research_fetch.py` for higher GitHub REST API limits.
-- `MAUSBOT_MCP_URL` (optional): publicly reachable HTTP MCP endpoint (`https://mcp.mausbot.com`). Used directly by Python for `hand_off_task` (not exposed to `cmd`).
+- `MAUSBOT_MCP_URL` (optional): publicly reachable HTTP MCP endpoint (`https://mcp.example.com`). Used directly by Python for `hand_off_task` (not exposed to `cmd`).
 - `MAUSBOT_MCP_TOKEN` (optional secret): Bearer token sent on MCP requests when set.
 
 ## Usage
@@ -60,7 +60,7 @@ Managed via `GET` + `PATCH https://app.zyte.com/api/v2/projects/890284` (`python
 
 ```bash
 curl -sS -u "$ZYTE_API_KEY:" https://app.zyte.com/api/run.json \
-  -d project=890284 \
+  -d project=<PROJECT_ID> \
   -d spider=py:research_worker.py \
   -d priority=4 \
   --data-urlencode 'cmd_args=--topic "Scrapy Cloud patterns" --goal "Analyze public GitHub repos using Scrapy Cloud features..." --depth deep --callback-bot scrapyCloudBot'
@@ -76,7 +76,7 @@ curl -sS -u "$ZYTE_API_KEY:" https://app.zyte.com/api/run.json \
 - `--callback-bot` (optional): Passed as `to_bot` in MCP `hand_off_task`.
 - `--models` (optional): Comma-separated model list overriding `CMD_MODELS` for extraction rounds.
 - `--synth-models` (optional): Comma-separated model list overriding `CMD_SYNTH_MODELS` for synthesis/polish passes.
-- `--seed-job` (optional): Prior job ID (e.g. `890284/2/3`) to load context from and skip already-fetched URLs.
+- `--seed-job` (optional): Prior job ID (e.g. `<PROJECT_ID>/2/3`) to load context from and skip already-fetched URLs.
 - `--refetch-seed` (optional): Re-fetch URLs from `--seed-job` instead of skipping them.
 - `--no-handoff` (optional): Skip calling `hand_off_task`.
 - `--dry-run` (optional): Skip `cmd` and verify settings injection and collection persistence.
@@ -86,15 +86,15 @@ curl -sS -u "$ZYTE_API_KEY:" https://app.zyte.com/api/run.json \
 ```bash
 # Status
 curl -sS -u "$ZYTE_API_KEY:" \
-  "https://app.zyte.com/api/jobs/list.json?project=890284&job=890284/2/3"
+  "https://app.zyte.com/api/jobs/list.json?project=<PROJECT_ID>&job=<PROJECT_ID>/2/3"
 
 # Live/finished logs (both storage.zyte.com and storage.scrapinghub.com return HTTP 200)
 curl -sS -u "$ZYTE_API_KEY:" \
-  "https://storage.zyte.com/logs/890284/2/3?format=text"
+  "https://storage.zyte.com/logs/<PROJECT_ID>/2/3?format=text"
 
 # Saved report (job key with '/' replaced by '_')
 curl -sS -u "$ZYTE_API_KEY:" \
-  "https://storage.zyte.com/collections/890284/s/research_reports/890284_2_3"
+  "https://storage.zyte.com/collections/<PROJECT_ID>/s/research_reports/<PROJECT_ID>_2_3"
 ```
 
 ## How it works
@@ -124,7 +124,7 @@ curl -sS -u "$ZYTE_API_KEY:" \
 ├── docs/
 │   ├── MAINTENANCE.md          # Self-contained ops & update guide for future maintainers/agents
 │   └── screenshots/
-│       └── job-log.png         # Excerpt from verified job 890284/2/3
+│       └── job-log.png         # Excerpt from verified job <PROJECT_ID>/2/3
 ├── researcher/
 │   ├── __init__.py
 │   ├── settings.py             # Lightweight Scrapy settings (no browser)
@@ -137,14 +137,14 @@ curl -sS -u "$ZYTE_API_KEY:" \
 ├── LICENSE
 ├── README.md
 ├── requirements.txt
-├── scrapinghub.yml             # Project 890284, image: true (no API key)
+├── scrapinghub.yml.example     # Template; copy to git-ignored scrapinghub.yml (CI writes it from SHUB_PROJECT_ID)
 ├── scrapy.cfg
 └── setup.py
 ```
 
 ## Known limitations
 
-- **1 concurrent job slot:** project `890284` currently has `kumounits: 1`, so a second job queues until the active job finishes. Within a single job, `research_fetch.py` fetches up to 4 URLs in parallel (max 2 per domain).
+- **1 concurrent job slot:** project `<PROJECT_ID>` currently has `kumounits: 1`, so a second job queues until the active job finishes. Within a single job, `research_fetch.py` fetches up to 4 URLs in parallel (max 2 per domain).
 - **Search discovery:** `https://html.duckduckgo.com/html/` often returns HTTP `202` anti-bot challenges to Scrapy Cloud IPs, and `https://s.jina.ai/` returns HTTP `401` without a key; `r.jina.ai/<URL>` works unauthenticated. Provide seed URLs in `--goal`, and optionally configure `GITHUB_TOKEN` for GitHub Search API jobs.
 - **Inactivity timeout:** full units have no hard runtime limit, but any job producing no log output for 1 hour is cancelled as stalled (prevented by the 30-second heartbeat).
 - **Collection size:** reports above `900,000` UTF-8 bytes are truncated with `report_truncated: true`; `sources` stores up to `200` compact entries.

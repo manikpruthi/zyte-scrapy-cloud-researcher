@@ -1,0 +1,3 @@
+projects:
+  default: <PROJECT_ID>
+image: true

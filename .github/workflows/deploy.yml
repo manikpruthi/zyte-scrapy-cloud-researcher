@@ -8,7 +8,6 @@ on:
       - Dockerfile
       - requirements.txt
       - setup.py
-      - scrapinghub.yml
       - scrapy.cfg
       - "bin/**"
       - "researcher/**"
@@ -47,8 +46,8 @@ jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     env:
-      PROJECT_ID: "890284"
-      IMAGE_REPO: images.scrapinghub.com/project/890284
+      PROJECT_ID: ${{ secrets.SHUB_PROJECT_ID }}
+      IMAGE_REPO: images.scrapinghub.com/project/${{ secrets.SHUB_PROJECT_ID }}
       DOCKER_DEFAULT_PLATFORM: linux/amd64
     steps:
       - name: Checkout repository
@@ -86,6 +85,7 @@ jobs:
           INPUT_CMD_VERSION: ${{ inputs.command_code_version }}
           INPUT_NO_CACHE: ${{ inputs.no_cache }}
         run: |
+          test -n "${PROJECT_ID}" || { echo "SHUB_PROJECT_ID secret is not configured" >&2; exit 1; }
           args=(buildx build --platform linux/amd64 --load -t "${IMAGE_REPO}:${IMAGE_VERSION}")
           if [ "${INPUT_NO_CACHE}" = "true" ]; then
             args+=(--pull --no-cache)
@@ -137,6 +137,8 @@ jobs:
           SHUB_APIKEY: ${{ secrets.SHUB_APIKEY }}
         run: |
           test -n "${SHUB_APIKEY}" || { echo "SHUB_APIKEY secret is not configured" >&2; exit 1; }
+          test -n "${PROJECT_ID}" || { echo "SHUB_PROJECT_ID secret is not configured" >&2; exit 1; }
+          printf 'projects:\n  default: %s\nimage: true\n' "${PROJECT_ID}" > scrapinghub.yml
           # IMPORTANT: Do NOT pass -v/--verbose to shub; verbose mode echoes project_settings and pull_auth_config.
           shub image test --version "${IMAGE_VERSION}"
           shub image push --version "${IMAGE_VERSION}"

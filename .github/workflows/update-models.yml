@@ -33,7 +33,7 @@ jobs:
   update-models:
     runs-on: ubuntu-latest
     env:
-      PROJECT_ID: "890284"
+      PROJECT_ID: ${{ secrets.SHUB_PROJECT_ID }}
     steps:
       - name: Update model setting via Zyte v2 API
         env:
@@ -64,7 +64,9 @@ jobs:
           if not apikey:
               raise SystemExit("SHUB_APIKEY secret is not configured")
 
-          project = os.environ["PROJECT_ID"]
+          project = os.environ.get("PROJECT_ID", "").strip()
+          if not project:
+              raise SystemExit("SHUB_PROJECT_ID secret is not configured")
           url = f"https://app.zyte.com/api/v2/projects/{project}"
           auth = base64.b64encode(f"{apikey}:".encode()).decode()
 

@@ -5,6 +5,7 @@ build/
 dist/
 .mcp.json
 .scrapinghub.yml
+scrapinghub.yml
 
 # macOS / OS junk
 .DS_Store

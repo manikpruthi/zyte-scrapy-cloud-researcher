@@ -1098,7 +1098,7 @@ def _parse_args(argv=None):
     parser.add_argument("--callback-bot", default="", help="Optional callback bot name for MCP hand_off_task")
     parser.add_argument("--models", default="", help="Comma-separated model override for extraction rounds")
     parser.add_argument("--synth-models", default="", help="Comma-separated model override for synthesis/polish passes")
-    parser.add_argument("--seed-job", default="", help="Prior Scrapy Cloud job ID (e.g. 890284/2/3) to build upon")
+    parser.add_argument("--seed-job", default="", help="Prior Scrapy Cloud job ID (e.g. <project_id>/2/3) to build upon")
     parser.add_argument("--refetch-seed", action="store_true", help="Allow re-fetching URLs from --seed-job")
     parser.add_argument("--no-handoff", action="store_true", help="Skip MCP hand_off_task call")
     parser.add_argument("--dry-run", action="store_true", help="Skip cmd and test settings/collection plumbing")
@@ -1127,7 +1127,7 @@ def main(argv=None):
 
     job_key = os.environ.get("SHUB_JOBKEY", "")
     safe_key = job_key.replace("/", "_") if job_key else "local_run"
-    project_id = job_key.split("/")[0] if "/" in job_key else os.environ.get("SHUB_PROJECT_ID", "890284")
+    project_id = job_key.split("/")[0] if "/" in job_key else os.environ.get("SHUB_PROJECT_ID", "")
 
     print(
         f"[worker] start topic={args.topic!r} depth={args.depth} rounds={rounds_planned} "
